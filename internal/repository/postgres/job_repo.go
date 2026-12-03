@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"database/sql"
+	"encoding/json"
 	"time"
 
 	"github.com/jmoiron/sqlx"
@@ -24,23 +25,43 @@ func NewJobRequestRepo() (*JobRepository, error) {
 	if err != nil {
 		return nil, err
 	}
+	_, _ = writer.Exec(`
+		ALTER TABLE service_requests ADD COLUMN IF NOT EXISTS building TEXT NOT NULL DEFAULT '';
+		ALTER TABLE service_requests ADD COLUMN IF NOT EXISTS landmark TEXT NOT NULL DEFAULT '';
+		ALTER TABLE service_requests ADD COLUMN IF NOT EXISTS latitude DOUBLE PRECISION;
+		ALTER TABLE service_requests ADD COLUMN IF NOT EXISTS longitude DOUBLE PRECISION;
+		ALTER TABLE isps ADD COLUMN IF NOT EXISTS jobs_done INTEGER NOT NULL DEFAULT 0;
+	`)
 	return &JobRepository{
 		reader: sqlx.NewDb(reader, "postgres"),
 		writer: sqlx.NewDb(writer, "postgres"),
 	}, nil
 }
 
-const jobColumns = `id,customer_id,requester_role,request_type,mode,target_isp_id,target_technician_id,assigned_isp_id,assigned_technician_id,location_id,county,town,village,service_type,speed_mbps,description,photo_urls,budget,preferred_date,status,is_available,created_at,updated_at,deleted_at`
-const jobSelectColumns = `id,customer_id,requester_role,request_type,mode,COALESCE(target_isp_id::text,''),COALESCE(target_technician_id::text,''),COALESCE(assigned_isp_id::text,''),COALESCE(assigned_technician_id::text,''),COALESCE(location_id::text,''),county,town,village,service_type,COALESCE(speed_mbps,0),description,COALESCE(photo_urls,'{}'::text[]),budget,preferred_date,status,is_available,created_at,updated_at,deleted_at,warranty_days,warranty_expires_at,response_due_at,quote_due_at,installation_due_at,viewed_at,accepted_at,scheduled_at,completed_at,loss_reason`
+const jobColumns = `id,customer_id,requester_role,request_type,mode,target_isp_id,target_technician_id,assigned_isp_id,assigned_technician_id,location_id,county,town,village,building,landmark,latitude,longitude,service_type,speed_mbps,description,photo_urls,budget,preferred_date,status,is_available,created_at,updated_at,deleted_at`
+const jobSelectColumns = `id,customer_id,requester_role,request_type,mode,COALESCE(target_isp_id::text,''),COALESCE(target_technician_id::text,''),COALESCE(assigned_isp_id::text,''),COALESCE(assigned_technician_id::text,''),COALESCE(location_id::text,''),county,town,village,COALESCE(building,''),COALESCE(landmark,''),latitude,longitude,service_type,COALESCE(speed_mbps,0),description,COALESCE(photo_urls,'{}'::text[]),budget,preferred_date,status,is_available,created_at,updated_at,deleted_at,warranty_days,warranty_expires_at,response_due_at,quote_due_at,installation_due_at,viewed_at,accepted_at,scheduled_at,completed_at,loss_reason`
 
 func scanJob(row interface{ Scan(...interface{}) error }) (*models.JobRequest, error) {
 	job := &models.JobRequest{}
-	err := row.Scan(&job.ID, &job.CustomerID, &job.RequesterRole, &job.RequestType, &job.Mode, &job.TargetISPID, &job.TechnicianID, &job.AssignedISPID, &job.AssignedTechnicianID, &job.LocationID, &job.County, &job.Town, &job.Village, &job.ServiceType, &job.SpeedMbps, &job.Description, pq.Array(&job.PhotoURLs), &job.Budget, &job.PreferredDate, &job.Status, &job.IsAvailable, &job.CreatedAt, &job.UpdatedAt, &job.DeletedAt, &job.WarrantyDays, &job.WarrantyExpiresAt, &job.ResponseDueAt, &job.QuoteDueAt, &job.InstallationDueAt, &job.ViewedAt, &job.AcceptedAt, &job.ScheduledAt, &job.CompletedAt, &job.LossReason)
+	err := row.Scan(&job.ID, &job.CustomerID, &job.RequesterRole, &job.RequestType, &job.Mode, &job.TargetISPID, &job.TechnicianID, &job.AssignedISPID, &job.AssignedTechnicianID, &job.LocationID, &job.County, &job.Town, &job.Village, &job.Building, &job.Landmark, &job.Latitude, &job.Longitude, &job.ServiceType, &job.SpeedMbps, &job.Description, pq.Array(&job.PhotoURLs), &job.Budget, &job.PreferredDate, &job.Status, &job.IsAvailable, &job.CreatedAt, &job.UpdatedAt, &job.DeletedAt, &job.WarrantyDays, &job.WarrantyExpiresAt, &job.ResponseDueAt, &job.QuoteDueAt, &job.InstallationDueAt, &job.ViewedAt, &job.AcceptedAt, &job.ScheduledAt, &job.CompletedAt, &job.LossReason)
 	return job, err
 }
 
 func (r *JobRepository) CreateJobRequest(job *models.JobRequest) error {
-	_, err := r.writer.Exec(`INSERT INTO service_requests (`+jobColumns+`) VALUES ($1,$2,$3,$4,$5,NULLIF($6,'')::uuid,NULLIF($7,'')::uuid,NULLIF($8,'')::uuid,NULLIF($9,'')::uuid,NULLIF($10,'')::uuid,$11,$12,$13,$14,NULLIF($15,0),$16,$17,$18,$19,$20,$21,$22,$23,$24)`, job.ID, job.CustomerID, job.RequesterRole, job.RequestType, job.Mode, job.TargetISPID, job.TechnicianID, job.AssignedISPID, job.AssignedTechnicianID, job.LocationID, job.County, job.Town, job.Village, job.ServiceType, job.SpeedMbps, job.Description, pq.Array(job.PhotoURLs), job.Budget, job.PreferredDate, job.Status, job.IsAvailable, job.CreatedAt, job.UpdatedAt, job.DeletedAt)
+	photos := job.PhotoURLs
+	if photos == nil {
+		photos = []string{}
+	}
+	_, err := r.writer.Exec(`INSERT INTO service_requests (`+jobColumns+`) VALUES ($1,$2,$3,$4,$5,NULLIF($6,'')::uuid,NULLIF($7,'')::uuid,NULLIF($8,'')::uuid,NULLIF($9,'')::uuid,NULLIF($10,'')::uuid,$11,$12,$13,$14,$15,$16,$17,$18,NULLIF($19,0),$20,$21,$22,$23,$24,$25,$26,$27,$28)`, job.ID, job.CustomerID, job.RequesterRole, job.RequestType, job.Mode, job.TargetISPID, job.TechnicianID, job.AssignedISPID, job.AssignedTechnicianID, job.LocationID, job.County, job.Town, job.Village, job.Building, job.Landmark, job.Latitude, job.Longitude, job.ServiceType, job.SpeedMbps, job.Description, pq.Array(photos), job.Budget, job.PreferredDate, job.Status, job.IsAvailable, job.CreatedAt, job.UpdatedAt, job.DeletedAt)
+	if err != nil {
+		return err
+	}
+	// Direct requests should appear in the provider's in-app inbox as soon as
+	// they are created. Broadcast requests are additionally handled by matching.
+	_, _ = r.writer.Exec(`INSERT INTO notifications (id,user_id,type,title,message,data,created_at)
+		SELECT gen_random_uuid(),recipient,'service_request_received','New service request','A customer sent you a service request.',jsonb_build_object('request_id',$1::text),now()
+		FROM (SELECT COALESCE((SELECT user_id FROM technicians WHERE id=NULLIF($2,'')::uuid),NULLIF($2,'')::uuid) AS recipient UNION SELECT NULLIF($3,'')::uuid) targets
+		WHERE recipient IS NOT NULL`, job.ID, job.TechnicianID, job.TargetISPID)
 	return err
 }
 
@@ -55,13 +76,13 @@ func (r *JobRepository) ListForTechnician(id, status string) ([]*models.JobReque
 	return r.list(`(target_technician_id=$1 OR assigned_technician_id=$1 OR EXISTS (SELECT 1 FROM service_request_applications a WHERE a.request_id=service_requests.id AND a.applicant_id=$1)) AND ($2='' OR status=$2)`, id, status)
 }
 func (r *JobRepository) ListForISP(id, status string) ([]*models.JobRequest, error) {
-	return r.list(`(target_isp_id=$1 OR assigned_isp_id=$1 OR (customer_id=$1 AND requester_role='isp') OR EXISTS (SELECT 1 FROM service_request_applications a WHERE a.request_id=service_requests.id AND a.applicant_id=$1)) AND ($2='' OR status=$2)`, id, status)
+	return r.list(`(target_isp_id=$1 OR assigned_isp_id=$1 OR (customer_id=$1 AND requester_role='isp') OR EXISTS (SELECT 1 FROM service_request_applications a WHERE a.request_id=service_requests.id AND a.applicant_id=$1) OR EXISTS (SELECT 1 FROM matches m WHERE m.request_id=service_requests.id AND m.provider_id=$1 AND m.status IN ('notified','seen','accepted','assigned'))) AND ($2='' OR status=$2)`, id, status)
 }
 func (r *JobRepository) GetForParticipant(requestID, participantID string) (*models.JobRequest, error) {
-	return scanJob(r.reader.QueryRow(`SELECT `+jobSelectColumns+` FROM service_requests WHERE id=$1 AND deleted_at IS NULL AND (customer_id=$2 OR target_isp_id=$2 OR assigned_isp_id=$2 OR target_technician_id=$2 OR assigned_technician_id=$2)`, requestID, participantID))
+	return scanJob(r.reader.QueryRow(`SELECT `+jobSelectColumns+` FROM service_requests WHERE id=$1 AND deleted_at IS NULL AND (customer_id=$2 OR target_isp_id=$2 OR assigned_isp_id=$2 OR target_technician_id=$2 OR assigned_technician_id=$2 OR target_technician_id IN (SELECT id FROM technicians WHERE user_id=$2) OR assigned_technician_id IN (SELECT id FROM technicians WHERE user_id=$2) OR EXISTS (SELECT 1 FROM matches m WHERE m.request_id=service_requests.id AND m.provider_id=$2 AND m.status IN ('notified','seen','accepted','assigned')) OR (is_available=true AND status='open'))`, requestID, participantID))
 }
 func (r *JobRepository) ListAvailable(county, town, serviceType string) ([]*models.JobRequest, error) {
-	return r.list(`mode='broadcast' AND is_available=true AND status='open' AND ($1='' OR lower(county)=lower($1)) AND ($2='' OR lower(town)=lower($2)) AND ($3='' OR service_type=$3)`, county, town, serviceType)
+	return r.list(`mode='broadcast' AND is_available=true AND status='open' AND status != 'completed' AND ($1='' OR lower(county)=lower($1)) AND ($2='' OR lower(town)=lower($2)) AND ($3='' OR service_type=$3)`, county, town, serviceType)
 }
 func (r *JobRepository) list(where string, args ...interface{}) ([]*models.JobRequest, error) {
 	rows, err := r.reader.Query(`SELECT `+jobSelectColumns+` FROM service_requests WHERE deleted_at IS NULL AND `+where+` ORDER BY created_at DESC`, args...)
@@ -92,6 +113,9 @@ func (r *JobRepository) ApplyToJob(a *models.JobApplication) error {
 	if affected == 0 {
 		return sql.ErrNoRows
 	}
+	_, _ = r.writer.Exec(`INSERT INTO notifications (id,user_id,type,title,message,data,created_at)
+		SELECT gen_random_uuid(),customer_id,'technician_offer_received','New offer received','A provider sent an offer for your service request.',jsonb_build_object('job_request_id',$2,'application_id',$1),now()
+		FROM service_requests WHERE id=$2`, a.ID, a.RequestID)
 	return nil
 }
 
@@ -140,6 +164,16 @@ func (r *JobRepository) AssignApplication(requestID, customerID, applicationID s
 			AND NOT EXISTS(SELECT 1 FROM work_engagements WHERE request_id=$2 AND technician_id=$1 AND status='active')`, applicant, requestID); err != nil {
 			return nil, err
 		}
+	}
+	var custName, custPhone, provName, provPhone string
+	_ = tx.QueryRow(`SELECT COALESCE(name,''), COALESCE(phone,'') FROM users WHERE id=$1`, customerID).Scan(&custName, &custPhone)
+	_ = tx.QueryRow(`SELECT COALESCE(name,''), COALESCE(phone,'') FROM users WHERE id=$1`, applicant).Scan(&provName, &provPhone)
+	if custPhone != "" && provPhone != "" {
+		custPayload, _ := json.Marshal(map[string]any{"job_id": requestID, "phone": provPhone, "provider_name": provName, "type": "job_assigned"})
+		_, _ = tx.Exec(`INSERT INTO notifications(id,user_id,type,title,message,data,created_at) VALUES(gen_random_uuid(),$1,'job_assigned','Job offer accepted!',$2,$3,now())`, customerID, "You accepted "+provName+"'s offer for job #"+requestID+". Provider contact: "+provPhone, custPayload)
+
+		provPayload, _ := json.Marshal(map[string]any{"job_id": requestID, "phone": custPhone, "customer_name": custName, "type": "job_assigned"})
+		_, _ = tx.Exec(`INSERT INTO notifications(id,user_id,type,title,message,data,created_at) VALUES(gen_random_uuid(),$1,'job_assigned','Job offer accepted by client!',$2,$3,now())`, applicant, "Client "+custName+" accepted your offer for job #"+requestID+"! Client contact: "+custPhone, provPayload)
 	}
 	if err = tx.Commit(); err != nil {
 		return nil, err
@@ -201,8 +235,15 @@ func (r *JobRepository) UpdateJobStatus(id, actor, status string) error {
 	if status == "completed" {
 		completionGate = " AND EXISTS(SELECT 1 FROM installation_proofs p WHERE p.request_id=service_requests.id AND p.customer_confirmed_at IS NOT NULL AND jsonb_array_length(p.photo_urls)>=1 AND p.device_serial<>'' AND p.checklist <> '{}'::jsonb)"
 	}
+	// Technician assignments may contain the technician-profile ID while the
+	// authenticated principal is the linked user ID. Accept either only where
+	// the profile belongs to the principal; never trust a client-supplied ID.
 	result, err := r.writer.Exec(`UPDATE service_requests SET status=$1,is_available=false,completed_at=CASE WHEN $1='completed' THEN now() ELSE completed_at END,updated_at=now()
-		WHERE id=$2 AND status=ANY(string_to_array($4,',')) AND (target_technician_id=$3 OR target_isp_id=$3 OR assigned_technician_id=$3 OR assigned_isp_id=$3) AND deleted_at IS NULL`+completionGate, status, id, actor, allowedFrom)
+		WHERE id=$2 AND status=ANY(string_to_array($4,',')) AND (
+			target_technician_id=$3 OR assigned_technician_id=$3 OR target_isp_id=$3 OR assigned_isp_id=$3
+			OR target_technician_id IN (SELECT id FROM technicians WHERE user_id=$3)
+			OR assigned_technician_id IN (SELECT id FROM technicians WHERE user_id=$3)
+		) AND deleted_at IS NULL`+completionGate, status, id, actor, allowedFrom)
 	if err != nil {
 		return err
 	}
@@ -220,7 +261,8 @@ func (r *JobRepository) UpdateJobStatus(id, actor, status string) error {
 			AND NOT EXISTS(SELECT 1 FROM work_engagements WHERE request_id=$1 AND technician_id=COALESCE(service_requests.assigned_technician_id,service_requests.target_technician_id) AND status='active')`, id)
 	}
 	if status == "completed" {
-		_, _ = r.writer.Exec(`UPDATE technicians SET jobs_done=jobs_done+1,updated_at=now() WHERE user_id=(SELECT assigned_technician_id FROM service_requests WHERE id=$1)`, id)
+		_, _ = r.writer.Exec(`UPDATE technicians SET jobs_done=jobs_done+1,updated_at=now() WHERE user_id=(SELECT assigned_technician_id FROM service_requests WHERE id=$1) OR id=(SELECT assigned_technician_id FROM service_requests WHERE id=$1)`, id)
+		_, _ = r.writer.Exec(`UPDATE isps SET jobs_done=jobs_done+1,updated_at=now() WHERE id=(SELECT COALESCE(assigned_isp_id, target_isp_id) FROM service_requests WHERE id=$1)`, id)
 		_, _ = r.writer.Exec(`UPDATE work_engagements SET status='completed',ended_at=now() WHERE request_id=$1 AND status='active'`, id)
 	}
 	return nil
@@ -284,5 +326,9 @@ func (r *JobRepository) TerminateJob(requestID, actorID, reason string, endedAt 
 		return sql.ErrNoRows
 	}
 	_, _ = r.writer.Exec(`UPDATE work_engagements SET status='terminated',ended_at=$2,termination_reason=$3 WHERE request_id=$1 AND status='active'`, requestID, endedAt, reason)
+	_, _ = r.writer.Exec(`INSERT INTO notifications (id,user_id,type,title,message,data,created_at)
+		SELECT gen_random_uuid(),recipient,'installation_cancelled','Installation request cancelled','A customer or provider cancelled this installation request.',jsonb_build_object('request_id',$1),now()
+		FROM (SELECT customer_id AS recipient FROM service_requests WHERE id=$1 UNION SELECT target_isp_id FROM service_requests WHERE id=$1 UNION SELECT assigned_isp_id FROM service_requests WHERE id=$1) recipients
+		WHERE recipient IS NOT NULL AND recipient<>$2`, requestID, actorID)
 	return nil
 }

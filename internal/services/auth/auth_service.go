@@ -41,6 +41,7 @@ var (
 	ErrOTPExpired        = errors.New("OTP expired")
 	ErrInvalidToken      = errors.New("invalid token")
 	ErrInvalidPassword   = errors.New("invalid credentials")
+	ErrNoPasswordSet     = errors.New("no password set for this account. Please use 'Forgot password' to set a new password")
 	ErrAccountUnverified = errors.New("account is not verified")
 	ErrTokenRevoked      = errors.New("token revoked")
 	ErrRateLimited       = errors.New("too many attempts, try again later")
@@ -188,6 +189,10 @@ func (s *AuthService) AuthenticateWithPassword(phone, password string) (*models.
 		return nil, ErrInvalidPassword
 	}
 
+	if strings.TrimSpace(user.PasswordHash) == "" {
+		return nil, ErrNoPasswordSet
+	}
+
 	ok, err := utils.VerifyPassword(password, user.PasswordHash)
 	if err != nil || !ok {
 		return nil, ErrInvalidPassword
@@ -208,6 +213,10 @@ func (s *AuthService) AuthenticateWithUsername(username, password string) (*mode
 	if user.Status != "active" {
 		return nil, ErrInvalidPassword
 	}
+	if strings.TrimSpace(user.PasswordHash) == "" {
+		return nil, ErrNoPasswordSet
+	}
+
 	ok, err := utils.VerifyPassword(password, user.PasswordHash)
 	if !ok {
 		envAdminUser := strings.TrimSpace(os.Getenv("ADMIN_USERNAME"))
@@ -373,6 +382,41 @@ func (s *AuthService) ResetPasswordWithOTP(userID, phone, otp, newPassword strin
 	_ = s.userRepo.RevokeAllRefreshSessions(user.ID)
 
 	return user, nil
+}
+
+// ChangePassword verifies the current password before replacing its bcrypt
+// hash. It never accepts or stores plaintext credentials.
+func (s *AuthService) ChangePassword(userID, currentPassword, newPassword string) error {
+	currentPassword = strings.TrimSpace(currentPassword)
+	newPassword = strings.TrimSpace(newPassword)
+	if len(newPassword) < 8 {
+		return errors.New("password must be at least 8 characters")
+	}
+	if currentPassword == "" {
+		return ErrInvalidPassword
+	}
+	user, err := s.userRepo.GetUserByID(strings.TrimSpace(userID))
+	if err != nil || user == nil {
+		return ErrUserNotFound
+	}
+	valid, err := utils.VerifyPassword(currentPassword, user.PasswordHash)
+	if err != nil || !valid {
+		return ErrInvalidPassword
+	}
+	if currentPassword == newPassword {
+		return errors.New("new password must be different from the current password")
+	}
+	hash, err := utils.HashPassword(newPassword)
+	if err != nil {
+		return fmt.Errorf("hash password: %w", err)
+	}
+	user.PasswordHash = hash
+	user.UpdatedAt = time.Now().UTC()
+	if err := s.userRepo.UpdateUser(user); err != nil {
+		return fmt.Errorf("update user password: %w", err)
+	}
+	_ = s.userRepo.RevokeAllRefreshSessions(user.ID)
+	return nil
 }
 
 // VerifyOTP checks the OTP and marks the user as verified.

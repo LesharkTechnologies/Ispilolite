@@ -17,6 +17,7 @@ type ISPCard struct {
 	Town             string  `json:"town,omitempty"`
 	StartingPrice    float64 `json:"starting_price"`
 	TechniciansCount int     `json:"technicians_count"`
+	JobsDone         int     `json:"jobs_done"`
 	IdentityStatus   string  `json:"identity_status"`
 	BadgeLabel       string  `json:"badge_label"`
 	ProfilePath      string  `json:"profile_path"`
@@ -81,6 +82,8 @@ type JobCard struct {
 	Currency            string     `json:"currency"`
 	County              string     `json:"county"`
 	Town                string     `json:"town"`
+	Building            string     `json:"building,omitempty"`
+	Landmark            string     `json:"landmark,omitempty"`
 	Status              string     `json:"status"`
 	CustomerID          string     `json:"customer_id"`
 	CustomerName        string     `json:"customer_name"`
@@ -91,6 +94,8 @@ type JobCard struct {
 	CustomerBadge       string     `json:"customer_badge"`
 	TargetISPID         string     `json:"target_isp_id,omitempty"`
 	TargetISPName       string     `json:"target_isp_name,omitempty"`
+	CustomerPhone       string     `json:"customer_phone,omitempty"`
+	MaskedContact       string     `json:"masked_contact"`
 	ApplicationsCount   int        `json:"applications_count"`
 	PreferredDate       *time.Time `json:"preferred_date,omitempty"`
 	CreatedAt           time.Time  `json:"created_at"`
@@ -106,4 +111,5 @@ type MarketplaceCardsOverview struct {
 	TotalTechnicians  int                     `json:"total_technicians"`
 	TotalCustomers    int                     `json:"total_customers"`
 	TotalJobs         int                     `json:"total_jobs"`
+	LoggedInVisitors  int                     `json:"logged_in_visitors"`
 }

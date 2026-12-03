@@ -51,7 +51,11 @@ func (r *quotationRepository) FinalizeQuotation(q *models.Quotation) error {
 	if err != nil {
 		return err
 	}
-	_, err = tx.Exec(`INSERT INTO quotations (id,public_code,quotation_number,issuer_id,issuer_role,customer_id,request_id,company_name,company_phone,company_email,company_address,company_logo_url,business_type,customer_name,customer_phone,customer_email,customer_location,currency,subtotal,discount_amount,transport_enabled,transport_amount,tax_enabled,taxable_amount,tax_amount,tax_rate,tax_mode,total_amount,payment_method,payment_details,terms,notes,status,created_at,updated_at,finalized_at,expires_at) VALUES ($1,$2,$3,$4,$5,$6,NULLIF($7,'')::uuid,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37)`, q.ID, q.PublicCode, q.QuotationNumber, q.IssuerID, q.IssuerRole, q.CustomerID, q.RequestID, q.CompanyName, q.CompanyPhone, q.CompanyEmail, q.CompanyAddress, q.CompanyLogoURL, q.BusinessType, q.CustomerName, q.CustomerPhone, q.CustomerEmail, q.CustomerLocation, q.Currency, q.Subtotal, q.DiscountAmount, q.TransportEnabled, q.TransportAmount, q.TaxEnabled, q.TaxableAmount, q.TaxAmount, q.TaxRate, q.TaxMode, q.TotalAmount, q.PaymentMethod, payment, terms, q.Notes, q.Status, q.CreatedAt, q.UpdatedAt, q.FinalizedAt, q.ExpiresAt)
+	topology, err := json.Marshal(q.Topology)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(`INSERT INTO quotations (id,public_code,quotation_number,issuer_id,issuer_role,customer_id,request_id,company_name,company_phone,company_email,company_address,company_logo_url,business_type,customer_name,customer_phone,customer_email,customer_location,currency,subtotal,discount_amount,transport_enabled,transport_amount,tax_enabled,taxable_amount,tax_amount,tax_rate,tax_mode,total_amount,payment_method,payment_details,terms,notes,topology,status,created_at,updated_at,finalized_at,expires_at) VALUES ($1,$2,$3,$4,$5,$6,NULLIF($7,'')::uuid,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38)`, q.ID, q.PublicCode, q.QuotationNumber, q.IssuerID, q.IssuerRole, q.CustomerID, q.RequestID, q.CompanyName, q.CompanyPhone, q.CompanyEmail, q.CompanyAddress, q.CompanyLogoURL, q.BusinessType, q.CustomerName, q.CustomerPhone, q.CustomerEmail, q.CustomerLocation, q.Currency, q.Subtotal, q.DiscountAmount, q.TransportEnabled, q.TransportAmount, q.TaxEnabled, q.TaxableAmount, q.TaxAmount, q.TaxRate, q.TaxMode, q.TotalAmount, q.PaymentMethod, payment, terms, q.Notes, topology, q.Status, q.CreatedAt, q.UpdatedAt, q.FinalizedAt, q.ExpiresAt)
 	if err != nil {
 		return err
 	}
@@ -75,17 +79,72 @@ func (r *quotationRepository) FinalizeQuotation(q *models.Quotation) error {
 	return tx.Commit()
 }
 
-const quotationColumns = `id,public_code,quotation_number,issuer_id,issuer_role,customer_id,COALESCE(request_id::text,''),company_name,company_phone,company_email,company_address,company_logo_url,business_type,customer_name,customer_phone,customer_email,customer_location,currency,subtotal,discount_amount,transport_enabled,transport_amount,tax_enabled,taxable_amount,tax_amount,tax_rate,tax_mode,total_amount,payment_method,payment_details,terms,notes,status,created_at,updated_at,finalized_at,expires_at`
+func (r *quotationRepository) UpdateQuotation(q *models.Quotation) error {
+	tx, err := r.dbWriter.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	var currentStatus, currentIssuer string
+	var expiresAt sql.NullTime
+	if err = tx.QueryRow(`SELECT status,issuer_id::text,expires_at FROM quotations WHERE id=$1 FOR UPDATE`, q.ID).Scan(&currentStatus, &currentIssuer, &expiresAt); err != nil {
+		return err
+	}
+	if currentIssuer != q.IssuerID || currentStatus == "ACCEPTED" || currentStatus == "REJECTED" || currentStatus == "EXPIRED" || (expiresAt.Valid && !expiresAt.Time.After(time.Now().UTC())) {
+		return sql.ErrNoRows
+	}
+	payment, err := json.Marshal(q.PaymentDetails)
+	if err != nil {
+		return err
+	}
+	terms, err := json.Marshal(q.Terms)
+	if err != nil {
+		return err
+	}
+	topology, err := json.Marshal(q.Topology)
+	if err != nil {
+		return err
+	}
+	result, err := tx.Exec(`UPDATE quotations SET company_address=$1,company_logo_url=$2,currency=$3,subtotal=$4,discount_amount=$5,transport_enabled=$6,transport_amount=$7,tax_enabled=$8,taxable_amount=$9,tax_amount=$10,tax_rate=$11,tax_mode=$12,total_amount=$13,payment_method=$14,payment_details=$15,terms=$16,notes=$17,topology=$18,expires_at=$19,updated_at=$20,status='FINALIZED' WHERE id=$21 AND issuer_id=$22`,
+		q.CompanyAddress, q.CompanyLogoURL, q.Currency, q.Subtotal, q.DiscountAmount, q.TransportEnabled, q.TransportAmount, q.TaxEnabled, q.TaxableAmount, q.TaxAmount, q.TaxRate, q.TaxMode, q.TotalAmount, q.PaymentMethod, payment, terms, q.Notes, topology, q.ExpiresAt, q.UpdatedAt, q.ID, q.IssuerID)
+	if err != nil {
+		return err
+	}
+	if affected, _ := result.RowsAffected(); affected == 0 {
+		return sql.ErrNoRows
+	}
+	if _, err = tx.Exec(`DELETE FROM quotation_tax WHERE quotation_id=$1`, q.ID); err != nil {
+		return err
+	}
+	if _, err = tx.Exec(`DELETE FROM quotation_items WHERE quotation_id=$1`, q.ID); err != nil {
+		return err
+	}
+	for _, item := range q.Items {
+		if _, err = tx.Exec(`INSERT INTO quotation_items (id,quotation_id,item,description,unit_id,unit_name,unit_symbol,quantity,unit_price,gross_amount,discount_type,discount_value,discount_amount,amount,created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)`, item.ID, q.ID, item.Item, item.Description, item.UnitID, item.UnitName, item.UnitSymbol, item.Quantity, item.UnitPrice, item.GrossAmount, item.DiscountType, item.DiscountValue, item.DiscountAmount, item.Amount, item.CreatedAt); err != nil {
+			return err
+		}
+	}
+	if q.TaxEnabled {
+		if _, err = tx.Exec(`INSERT INTO quotation_tax (id,quotation_id,tax_rate_id,rate,calculation_type,taxable_amount,tax_amount) VALUES (gen_random_uuid(),$1,$2,$3,$4,$5,$6)`, q.ID, q.TaxRateID, q.TaxRate, q.TaxMode, q.TaxableAmount, q.TaxAmount); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+const quotationColumns = `id,public_code,quotation_number,issuer_id,issuer_role,customer_id,COALESCE(request_id::text,''),company_name,company_phone,company_email,company_address,company_logo_url,business_type,customer_name,customer_phone,customer_email,customer_location,currency,subtotal,discount_amount,transport_enabled,transport_amount,tax_enabled,taxable_amount,tax_amount,tax_rate,tax_mode,total_amount,payment_method,payment_details,terms,notes,topology,status,created_at,updated_at,finalized_at,expires_at`
 
 func scanQuotation(row interface{ Scan(...interface{}) error }) (*models.Quotation, error) {
 	q := &models.Quotation{}
-	var payment, terms []byte
-	err := row.Scan(&q.ID, &q.PublicCode, &q.QuotationNumber, &q.IssuerID, &q.IssuerRole, &q.CustomerID, &q.RequestID, &q.CompanyName, &q.CompanyPhone, &q.CompanyEmail, &q.CompanyAddress, &q.CompanyLogoURL, &q.BusinessType, &q.CustomerName, &q.CustomerPhone, &q.CustomerEmail, &q.CustomerLocation, &q.Currency, &q.Subtotal, &q.DiscountAmount, &q.TransportEnabled, &q.TransportAmount, &q.TaxEnabled, &q.TaxableAmount, &q.TaxAmount, &q.TaxRate, &q.TaxMode, &q.TotalAmount, &q.PaymentMethod, &payment, &terms, &q.Notes, &q.Status, &q.CreatedAt, &q.UpdatedAt, &q.FinalizedAt, &q.ExpiresAt)
+	var payment, terms, topology []byte
+	err := row.Scan(&q.ID, &q.PublicCode, &q.QuotationNumber, &q.IssuerID, &q.IssuerRole, &q.CustomerID, &q.RequestID, &q.CompanyName, &q.CompanyPhone, &q.CompanyEmail, &q.CompanyAddress, &q.CompanyLogoURL, &q.BusinessType, &q.CustomerName, &q.CustomerPhone, &q.CustomerEmail, &q.CustomerLocation, &q.Currency, &q.Subtotal, &q.DiscountAmount, &q.TransportEnabled, &q.TransportAmount, &q.TaxEnabled, &q.TaxableAmount, &q.TaxAmount, &q.TaxRate, &q.TaxMode, &q.TotalAmount, &q.PaymentMethod, &payment, &terms, &q.Notes, &topology, &q.Status, &q.CreatedAt, &q.UpdatedAt, &q.FinalizedAt, &q.ExpiresAt)
 	if err != nil {
 		return nil, err
 	}
 	_ = json.Unmarshal(payment, &q.PaymentDetails)
 	_ = json.Unmarshal(terms, &q.Terms)
+	_ = json.Unmarshal(topology, &q.Topology)
 	return q, nil
 }
 func (r *quotationRepository) loadItems(q *models.Quotation) error {
@@ -154,6 +213,36 @@ func (r *quotationRepository) UpdateQuotationStatus(id, customerID, status strin
 	if n == 0 {
 		return sql.ErrNoRows
 	}
+
+	if status == "ACCEPTED" {
+		var issuerID, companyName, companyPhone, customerName, customerPhone, quotationNumber string
+		if qErr := r.dbWriter.QueryRow(`
+			SELECT issuer_id, company_name, company_phone, customer_name, customer_phone, quotation_number
+			FROM quotations WHERE id = $1
+		`, id).Scan(&issuerID, &companyName, &companyPhone, &customerName, &customerPhone, &quotationNumber); qErr == nil {
+			custPayload, _ := json.Marshal(map[string]any{
+				"quotation_id":  id,
+				"phone":         companyPhone,
+				"provider_name": companyName,
+				"type":          "quotation_accepted",
+			})
+			_, _ = r.dbWriter.Exec(`
+				INSERT INTO notifications (id, user_id, type, title, message, data, created_at)
+				VALUES (gen_random_uuid(), $1, 'quotation_accepted', 'Quotation accepted', $2, $3, now())
+			`, customerID, "You accepted "+companyName+"’s quotation ("+quotationNumber+"). Provider contact: "+companyPhone, custPayload)
+
+			provPayload, _ := json.Marshal(map[string]any{
+				"quotation_id":  id,
+				"phone":         customerPhone,
+				"customer_name": customerName,
+				"type":          "quotation_accepted",
+			})
+			_, _ = r.dbWriter.Exec(`
+				INSERT INTO notifications (id, user_id, type, title, message, data, created_at)
+				VALUES (gen_random_uuid(), $1, 'quotation_accepted', 'Quotation accepted by client!', $2, $3, now())
+			`, issuerID, "Client "+customerName+" accepted your quotation ("+quotationNumber+")! Client contact: "+customerPhone, provPayload)
+		}
+	}
 	return nil
 }
 func (r *quotationRepository) GetUnit(id, issuerID string) (*models.QuotationUnit, error) {
@@ -206,7 +295,7 @@ func (r *quotationRepository) CreateQuotationDocument(document *models.Document)
 		return err
 	}
 	defer tx.Rollback()
-	if _, err = tx.Exec(`INSERT INTO documents(id,owner_id,quotation_id,object_key,media_url,storage_path,file_name,content_type,visibility,created_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT(quotation_id) DO UPDATE SET object_key=EXCLUDED.object_key,media_url=EXCLUDED.media_url,storage_path=EXCLUDED.storage_path,file_name=EXCLUDED.file_name`, document.ID, document.OwnerID, document.QuotationID, document.ObjectKey, document.MediaURL, document.StoragePath, document.FileName, document.ContentType, document.Visibility, document.CreatedAt); err != nil {
+	if err = tx.QueryRow(`INSERT INTO documents(id,owner_id,quotation_id,object_key,media_url,storage_path,file_name,content_type,visibility,created_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT(quotation_id) DO UPDATE SET object_key=EXCLUDED.object_key,media_url=EXCLUDED.media_url,storage_path=EXCLUDED.storage_path,file_name=EXCLUDED.file_name,created_at=EXCLUDED.created_at RETURNING id`, document.ID, document.OwnerID, document.QuotationID, document.ObjectKey, document.MediaURL, document.StoragePath, document.FileName, document.ContentType, document.Visibility, document.CreatedAt).Scan(&document.ID); err != nil {
 		return err
 	}
 	if _, err = tx.Exec(`INSERT INTO document_shares(id,document_id,user_id,permission) SELECT gen_random_uuid(),$1,q.customer_id,'DOWNLOAD' FROM quotations q WHERE q.id=$2 ON CONFLICT(document_id,user_id) DO UPDATE SET permission='DOWNLOAD'`, document.ID, document.QuotationID); err != nil {

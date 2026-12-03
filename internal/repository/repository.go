@@ -169,6 +169,7 @@ type QuotationRepository interface {
 	NextQuotationNumber(at time.Time) (string, error)
 	PublicCodeExists(code string) (bool, error)
 	FinalizeQuotation(quotation *models.Quotation) error
+	UpdateQuotation(quotation *models.Quotation) error
 	GetQuotationByID(id string) (*models.Quotation, error)
 	GetQuotationByPublicCode(code string) (*models.Quotation, error)
 	ListQuotations(userID, role, status string, limit int) ([]*models.Quotation, error)
@@ -198,4 +199,17 @@ type CacheRepository interface {
 	IsTokenRevoked(token string) bool
 	IncrementOTPAttempts(phone string, limit int, window time.Duration) (int, bool)
 	ResetOTPAttempts(phone string)
+}
+
+type ShowcaseRepository interface {
+	GetPostsByUser(userID, callerID string) ([]*models.ProviderPost, error)
+	GetPostByID(postID, callerID string) (*models.ProviderPost, error)
+	CreatePost(post *models.ProviderPost) error
+	DeletePost(postID, userID string) error
+	CountUserPosts(userID string) (int, error)
+	IsUserPromotional(userID string) (bool, error)
+	ToggleLike(postID, userID string) (bool, int, error)
+	GetComments(postID string) ([]models.PostComment, error)
+	AddComment(comment *models.PostComment) error
+	DeleteComment(commentID, userID string) error
 }

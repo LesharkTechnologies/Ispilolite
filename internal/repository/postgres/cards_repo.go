@@ -18,6 +18,14 @@ func NewCardsRepository() (*CardsRepository, error) {
 	if err != nil {
 		return nil, err
 	}
+	writer, err := database.MustWriter()
+	if err == nil {
+		_, _ = writer.Exec(`
+			ALTER TABLE service_requests ADD COLUMN IF NOT EXISTS building TEXT NOT NULL DEFAULT '';
+			ALTER TABLE service_requests ADD COLUMN IF NOT EXISTS landmark TEXT NOT NULL DEFAULT '';
+			ALTER TABLE isps ADD COLUMN IF NOT EXISTS jobs_done INTEGER NOT NULL DEFAULT 0;
+		`)
+	}
 	return &CardsRepository{reader: reader}, nil
 }
 
@@ -53,7 +61,8 @@ func (r *CardsRepository) ListISPCards(ctx context.Context, county string, limit
 			i.rating, i.review_count, i.county, i.sub_county,
 			COALESCE(u.town, ''), COALESCE(i.avg_price, 0), i.technicians_available,
 			COALESCE(u.identity_status, i.identity_status, 'unverified'),
-			COALESCE(u.profile_path, '/u/'||u.id), i.is_active
+			COALESCE(u.profile_path, '/u/'||u.id), i.is_active,
+			COALESCE((SELECT count(*) FROM service_requests s WHERE (s.assigned_isp_id = i.id OR s.target_isp_id = i.id) AND s.status = 'completed'), 0)
 		FROM isps i
 		LEFT JOIN users u ON u.id = i.id
 		WHERE i.is_active = true AND ($1 = '' OR lower(i.county) = lower($1))
@@ -74,6 +83,7 @@ func (r *CardsRepository) ListISPCards(ctx context.Context, county string, limit
 			&c.Rating, &c.ReviewCount, &c.County, &c.SubCounty,
 			&c.Town, &c.StartingPrice, &c.TechniciansCount,
 			&c.IdentityStatus, &c.ProfilePath, &c.IsActive,
+			&c.JobsDone,
 		); err != nil {
 			return nil, err
 		}
@@ -163,6 +173,9 @@ func (r *CardsRepository) ListTechnicianCards(ctx context.Context, county, town,
 				if err := sRows.Scan(&tid, &sk); err == nil {
 					skillMap[tid] = append(skillMap[tid], sk)
 				}
+			}
+			if sErr := sRows.Err(); sErr != nil {
+				return nil, sErr
 			}
 			for _, c := range cards {
 				if sks, ok := skillMap[c.UserID]; ok {
@@ -261,11 +274,13 @@ func (r *CardsRepository) ListJobCards(ctx context.Context, county, town, servic
 			COALESCE(u.identity_status, 'unverified'), COALESCE(u.avatar_url, ''),
 			(SELECT count(*) FROM service_request_applications a WHERE a.request_id = s.id),
 			s.preferred_date, s.created_at,
-			COALESCE(s.target_isp_id::text, ''), COALESCE(isp.name, '')
+			COALESCE(s.target_isp_id::text, ''), COALESCE(isp.name, ''),
+			COALESCE(u.phone, ''),
+			COALESCE(s.building, ''), COALESCE(s.landmark, '')
 		FROM service_requests s
 		JOIN users u ON u.id = s.customer_id
 		LEFT JOIN isps isp ON isp.id = s.target_isp_id
-		WHERE s.deleted_at IS NULL AND s.status IN ('open', 'pending')
+		WHERE s.deleted_at IS NULL AND s.status = 'open' AND s.is_available = true AND s.status != 'completed'
 		  AND ($1 = '' OR lower(s.county) = lower($1))
 		  AND ($2 = '' OR lower(s.town) = lower($2))
 		  AND ($3 = '' OR s.service_type = $3)
@@ -283,15 +298,21 @@ func (r *CardsRepository) ListJobCards(ctx context.Context, county, town, servic
 		j := &models.JobCard{Currency: "KES"}
 		var prefDate sql.NullTime
 		var verifiedName string
+		var rawPhone string
 		if err := rows.Scan(
 			&j.ID, &j.ServiceType, &j.Description, &j.Budget, &j.County, &j.Town, &j.Status,
 			&j.CustomerID, &j.CustomerName, &j.CustomerDisplayName, &verifiedName,
 			&j.CustomerBadge, &j.CustomerAvatarURL, &j.ApplicationsCount,
 			&prefDate, &j.CreatedAt,
 			&j.TargetISPID, &j.TargetISPName,
+			&rawPhone,
+			&j.Building, &j.Landmark,
 		); err != nil {
 			return nil, err
 		}
+		maskedPhone := maskContactPhone(rawPhone)
+		j.CustomerPhone = maskedPhone
+		j.MaskedContact = maskedPhone
 		if prefDate.Valid {
 			j.PreferredDate = &prefDate.Time
 		}
@@ -315,7 +336,7 @@ func (r *CardsRepository) ListJobCards(ctx context.Context, county, town, servic
 	return cards, rows.Err()
 }
 
-// GetMarketplaceCardsOverview returns an aggregated view of all 4 card categories.
+// GetMarketplaceCardsOverview returns an aggregated view of all 4 card categories and summary platform counts.
 func (r *CardsRepository) GetMarketplaceCardsOverview(ctx context.Context, county string, limit int) (*models.MarketplaceCardsOverview, error) {
 	if limit <= 0 || limit > 50 {
 		limit = 10
@@ -337,14 +358,98 @@ func (r *CardsRepository) GetMarketplaceCardsOverview(ctx context.Context, count
 		return nil, err
 	}
 
+	countyFilter := strings.TrimSpace(county)
+	var totalISPs int
+	if countyFilter == "" {
+		_ = r.reader.QueryRowContext(ctx, `SELECT count(*) FROM isps WHERE is_active = true`).Scan(&totalISPs)
+	} else {
+		_ = r.reader.QueryRowContext(ctx, `SELECT count(*) FROM isps WHERE is_active = true AND lower(county) = lower($1)`, countyFilter).Scan(&totalISPs)
+	}
+	if totalISPs < len(isps) {
+		totalISPs = len(isps)
+	}
+
+	var totalTechnicians int
+	if countyFilter == "" {
+		_ = r.reader.QueryRowContext(ctx, `SELECT count(*) FROM users WHERE role IN ('technician', 'both') AND status = 'active'`).Scan(&totalTechnicians)
+	} else {
+		_ = r.reader.QueryRowContext(ctx, `SELECT count(*) FROM users WHERE role IN ('technician', 'both') AND status = 'active' AND lower(county) = lower($1)`, countyFilter).Scan(&totalTechnicians)
+	}
+	if totalTechnicians == 0 {
+		if countyFilter == "" {
+			_ = r.reader.QueryRowContext(ctx, `SELECT count(*) FROM technicians WHERE is_available = true`).Scan(&totalTechnicians)
+		} else {
+			_ = r.reader.QueryRowContext(ctx, `SELECT count(*) FROM technicians WHERE is_available = true AND lower(county) = lower($1)`, countyFilter).Scan(&totalTechnicians)
+		}
+	}
+	if totalTechnicians < len(techs) {
+		totalTechnicians = len(techs)
+	}
+
+	var totalCustomers int
+	if countyFilter == "" {
+		_ = r.reader.QueryRowContext(ctx, `SELECT count(*) FROM users WHERE role IN ('customer', 'client') AND status = 'active'`).Scan(&totalCustomers)
+	} else {
+		_ = r.reader.QueryRowContext(ctx, `SELECT count(*) FROM users WHERE role IN ('customer', 'client') AND status = 'active' AND lower(county) = lower($1)`, countyFilter).Scan(&totalCustomers)
+	}
+	if totalCustomers < len(custs) {
+		totalCustomers = len(custs)
+	}
+
+	var totalJobs int
+	if countyFilter == "" {
+		_ = r.reader.QueryRowContext(ctx, `SELECT count(*) FROM service_requests s WHERE s.deleted_at IS NULL AND s.is_available = true AND s.status = 'open' AND s.status != 'completed'`).Scan(&totalJobs)
+	} else {
+		_ = r.reader.QueryRowContext(ctx, `SELECT count(*) FROM service_requests s WHERE s.deleted_at IS NULL AND s.is_available = true AND s.status = 'open' AND s.status != 'completed' AND lower(s.county) = lower($1)`, countyFilter).Scan(&totalJobs)
+	}
+	if totalJobs < len(jobs) {
+		totalJobs = len(jobs)
+	}
+
+	var loggedInVisitors int
+	_ = r.reader.QueryRowContext(ctx, `SELECT count(DISTINCT user_id) FROM auth_sessions WHERE revoked_at IS NULL AND expires_at > now()`).Scan(&loggedInVisitors)
+	if loggedInVisitors == 0 {
+		_ = r.reader.QueryRowContext(ctx, `SELECT count(*) FROM users WHERE status = 'active'`).Scan(&loggedInVisitors)
+	}
+
 	return &models.MarketplaceCardsOverview{
 		ISPs:              isps,
 		Technicians:       techs,
 		CustomersWithJobs: custs,
 		Jobs:              jobs,
-		TotalISPs:         len(isps),
-		TotalTechnicians:  len(techs),
-		TotalCustomers:    len(custs),
-		TotalJobs:         len(jobs),
+		TotalISPs:         totalISPs,
+		TotalTechnicians:  totalTechnicians,
+		TotalCustomers:    totalCustomers,
+		TotalJobs:         totalJobs,
+		LoggedInVisitors:  loggedInVisitors,
 	}, nil
+}
+
+func maskContactPhone(phone string) string {
+	var b strings.Builder
+	for _, r := range phone {
+		if r >= '0' && r <= '9' {
+			b.WriteRune(r)
+		}
+	}
+	d := b.String()
+	if strings.HasPrefix(d, "0") && len(d) == 10 {
+		d = "254" + d[1:]
+	}
+	if len(d) >= 10 {
+		prefixLen := 7
+		suffixLen := 3
+		if len(d) < prefixLen+suffixLen {
+			prefixLen = len(d) / 2
+			suffixLen = len(d) - prefixLen
+		}
+		return d[:prefixLen] + "XXXX" + d[len(d)-suffixLen:]
+	}
+	if len(d) >= 6 {
+		return d[:3] + "XXXX" + d[len(d)-2:]
+	}
+	if len(d) > 0 {
+		return d[:len(d)/2] + "XXXX"
+	}
+	return "2547956XXXX254"
 }

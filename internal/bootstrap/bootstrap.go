@@ -39,6 +39,7 @@ func StartBackgroundWorkers(ctx context.Context, matcher *matching.MatchingServi
 	// Expire overdue vacancies and service requests every hour.
 	worklife.StartDeadlineScheduler(ctx, db, logger)
 	search.StartDefaultSyncer(ctx)
+	postgres.StartBillingOutboxWorker(ctx, db, logger)
 
 	// Roll up audit events into dated archives.
 	audit.Configure(db, os.Getenv("AUDIT_ARCHIVE_ROOT")).StartScheduler(ctx, time.Local, logger)

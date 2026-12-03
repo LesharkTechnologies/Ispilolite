@@ -59,8 +59,11 @@ const promotionColumnsSQL = `p.id,p.owner_id,p.listing_type,p.listing_id,p.listi
 	p.cancelled_at,p.suspended_at,p.created_at,p.updated_at`
 
 func promotionAccessSQL(roleArg, actorArg string) string {
-	return fmt.Sprintf(`(%[1]s='admin' OR p.owner_id=%[2]s OR (p.listing_type='billing_system' AND EXISTS (
-		SELECT 1 FROM billing_system_managers m WHERE m.billing_system_id=p.listing_id AND m.user_id=%[2]s)))`, roleArg, actorArg)
+	return fmt.Sprintf(`(%[1]s='admin' OR p.owner_id=%[2]s OR (p.listing_type='billing_system' AND (
+		EXISTS (SELECT 1 FROM billing_provider_members m JOIN billing_systems b ON b.provider_id=m.provider_id
+			WHERE b.id=p.listing_id AND m.user_id=%[2]s AND m.status='active' AND m.role IN ('owner','admin','editor'))
+		OR EXISTS (SELECT 1 FROM billing_system_members sm WHERE sm.billing_system_id=p.listing_id AND sm.user_id=%[2]s
+			AND sm.status='active' AND sm.role IN ('admin','editor')))))`, roleArg, actorArg)
 }
 
 // ResolveListing verifies that actorID can promote the requested listing and
@@ -74,7 +77,9 @@ func (r *PromotionRepository) ResolveListing(ctx context.Context, actorID, role,
 		err = r.reader.QueryRowContext(ctx, `SELECT b.name,'/billing-systems/'||b.slug
 			FROM billing_systems b
 			WHERE b.id=$1 AND b.status='active'
-			AND ($2::boolean OR b.owner_id=$3 OR EXISTS(SELECT 1 FROM billing_system_managers m WHERE m.billing_system_id=b.id AND m.user_id=$3))`, listingID, admin, actorID).Scan(&name, &internalPath)
+			AND ($2::boolean
+				OR EXISTS(SELECT 1 FROM billing_provider_members m WHERE m.provider_id=b.provider_id AND m.user_id=$3 AND m.status='active' AND m.role IN ('owner','admin','editor'))
+				OR EXISTS(SELECT 1 FROM billing_system_members sm WHERE sm.billing_system_id=b.id AND sm.user_id=$3 AND sm.status='active' AND sm.role IN ('admin','editor')))`, listingID, admin, actorID).Scan(&name, &internalPath)
 	case models.PromotionListingISP:
 		err = r.reader.QueryRowContext(ctx, `SELECT COALESCE(NULLIF(u.display_name,''), u.name), COALESCE(u.profile_path, '/u/'||COALESCE(u.profile_slug, u.id::text))
 			FROM users u JOIN isps i ON i.id=u.id
@@ -422,6 +427,10 @@ func (r *PromotionRepository) Insights(ctx context.Context, promotionID string, 
 		}
 		out.Roles = append(out.Roles, item)
 	}
+	if err := roleRows.Err(); err != nil {
+		roleRows.Close()
+		return nil, err
+	}
 	if err := roleRows.Close(); err != nil {
 		return nil, err
 	}
@@ -442,6 +451,10 @@ func (r *PromotionRepository) Insights(ctx context.Context, promotionID string, 
 		}
 		item.ClickThroughRate = clickThroughRate(item.Clicks, item.Impressions)
 		out.Locations = append(out.Locations, item)
+	}
+	if err := locationRows.Err(); err != nil {
+		locationRows.Close()
+		return nil, err
 	}
 	if err := locationRows.Close(); err != nil {
 		return nil, err
@@ -464,6 +477,10 @@ func (r *PromotionRepository) Insights(ctx context.Context, promotionID string, 
 		}
 		item.ClickThroughRate = clickThroughRate(item.Clicks, item.Impressions)
 		out.Placements = append(out.Placements, item)
+	}
+	if err := placementRows.Err(); err != nil {
+		placementRows.Close()
+		return nil, err
 	}
 	if err := placementRows.Close(); err != nil {
 		return nil, err

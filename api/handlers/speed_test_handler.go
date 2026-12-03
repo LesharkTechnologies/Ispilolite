@@ -2,9 +2,11 @@ package handlers
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -268,6 +270,67 @@ func (h *SpeedTestHandler) AdminAggregate(w http.ResponseWriter, r *http.Request
 		return
 	}
 	respondWithJSON(w, http.StatusOK, dto.APIResponse{Success: true, Message: fmt.Sprintf("monthly speed statistics aggregated for %s %d", time.Month(body.Month).String(), body.Year)})
+}
+
+const (
+	speedPayloadDefaultBytes = 6 << 20
+	speedPayloadMaxBytes     = 24 << 20
+	speedUploadMaxBytes      = 24 << 20
+)
+
+// Payload streams incompressible bytes so the client can measure raw download
+// throughput against this API. It never touches the database or user data.
+func (h *SpeedTestHandler) Payload(w http.ResponseWriter, r *http.Request) {
+	size := speedPayloadDefaultBytes
+	if raw := strings.TrimSpace(r.URL.Query().Get("bytes")); raw != "" {
+		if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 {
+			size = parsed
+		}
+	}
+	if size > speedPayloadMaxBytes {
+		size = speedPayloadMaxBytes
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Length", strconv.Itoa(size))
+	w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+	w.Header().Set("Pragma", "no-cache")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	if r.Method == http.MethodHead {
+		return
+	}
+	chunk := make([]byte, 64<<10)
+	if _, err := rand.Read(chunk); err != nil {
+		for i := range chunk {
+			chunk[i] = byte(i * 31)
+		}
+	}
+	remaining := size
+	for remaining > 0 {
+		n := len(chunk)
+		if n > remaining {
+			n = remaining
+		}
+		if _, err := w.Write(chunk[:n]); err != nil {
+			return
+		}
+		remaining -= n
+	}
+}
+
+// PayloadUpload discards a bounded upload body and reports how many bytes were
+// received, which lets the client measure upload throughput.
+func (h *SpeedTestHandler) PayloadUpload(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, speedUploadMaxBytes)
+	received, err := io.Copy(io.Discard, r.Body)
+	if err != nil {
+		respondWithErrorRaw(w, http.StatusBadRequest, "upload measurement failed")
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	respondWithJSON(w, http.StatusOK, dto.APIResponse{
+		Success: true,
+		Data:    map[string]any{"bytes": received},
+	})
 }
 
 func validateSpeedTest(item *models.SpeedTest) error {

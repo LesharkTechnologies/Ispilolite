@@ -18,6 +18,7 @@ type fakeCardsStore struct {
 	custs    []*models.CustomerWithJobsCard
 	jobs     []*models.JobCard
 	overview *models.MarketplaceCardsOverview
+	market   *models.MarketSummary
 	err      error
 }
 
@@ -39,6 +40,42 @@ func (f *fakeCardsStore) ListJobCards(ctx context.Context, county, town, service
 
 func (f *fakeCardsStore) GetMarketplaceCardsOverview(ctx context.Context, county string, limit int) (*models.MarketplaceCardsOverview, error) {
 	return f.overview, f.err
+}
+
+func (f *fakeCardsStore) GetMarketSummary(ctx context.Context, county, serviceType, period string) (*models.MarketSummary, error) {
+	return f.market, f.err
+}
+
+func TestCardsHandler_MarketSummary(t *testing.T) {
+	store := &fakeCardsStore{market: &models.MarketSummary{
+		Period: "30d",
+		County: "Nairobi",
+		Overview: models.MarketOverview{
+			TotalRequests:     100,
+			CompletedRequests: 42,
+			Currency:          "KES",
+		},
+		Services: []models.MarketServiceDemand{{
+			ServiceType: "cctv_installation",
+			Requests:    60,
+		}},
+	}}
+	handler := newCardsHandlerWithStore(store)
+	req := httptest.NewRequest(http.MethodGet, "/market-summary?county=Nairobi&period=30d", nil)
+	res := httptest.NewRecorder()
+
+	handler.MarketSummary(res, req)
+
+	if res.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", res.Code, res.Body.String())
+	}
+	var envelope dto.APIResponse
+	if err := json.Unmarshal(res.Body.Bytes(), &envelope); err != nil {
+		t.Fatal(err)
+	}
+	if !envelope.Success {
+		t.Fatal("expected successful market summary response")
+	}
 }
 
 func TestCardsHandler_ListTechniciansWithDisplayNameAndIdentity(t *testing.T) {
@@ -277,6 +314,7 @@ func TestCardsHandler_Overview(t *testing.T) {
 			TotalTechnicians: 12,
 			TotalCustomers:   7,
 			TotalJobs:        9,
+			LoggedInVisitors: 25,
 		},
 	}
 	h := newCardsHandlerWithStore(store)

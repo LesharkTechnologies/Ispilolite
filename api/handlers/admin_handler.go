@@ -262,6 +262,133 @@ func (h *AdminHandler) SetUserStatus(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// FlagUser lets an admin flag an account directly from the admin console. The
+// record is stored as an approved trust-and-safety flag with the admin as both
+// reporter and reviewer, and the chosen account action is applied atomically.
+// Suspending an account additionally requires the acting admin to re-enter
+// their own password (step-up confirmation) so a hijacked session cannot
+// silently disable accounts.
+func (h *AdminHandler) FlagUser(w http.ResponseWriter, r *http.Request) {
+	targetUserID := pathParam(r.URL.Path, "/api/v1/admin/users/")
+	targetUserID = strings.TrimSuffix(targetUserID, "/flag")
+	targetUserID = strings.TrimSuffix(targetUserID, "/")
+	adminID := userIDFromContext(r.Context())
+	if targetUserID == "" {
+		respondWithError(w, http.StatusBadRequest, "user id is required")
+		return
+	}
+	if targetUserID == adminID {
+		respondWithError(w, http.StatusBadRequest, "you cannot flag your own account")
+		return
+	}
+	var input struct {
+		Category string `json:"category"`
+		Reason   string `json:"reason"`
+		Action   string `json:"action"`
+		Password string `json:"password"`
+	}
+	if decodeJSON(w, r, &input) != nil {
+		respondWithError(w, http.StatusBadRequest, "invalid flag payload")
+		return
+	}
+	category := strings.ToLower(strings.TrimSpace(input.Category))
+	reason := strings.TrimSpace(input.Reason)
+	action := strings.ToLower(strings.TrimSpace(input.Action))
+	if action == "" {
+		action = "none"
+	}
+	if !models.ValidFlagCategory(category) {
+		respondWithError(w, http.StatusBadRequest, "unsupported flag category")
+		return
+	}
+	if len(reason) < 10 || len(reason) > 4000 {
+		respondWithError(w, http.StatusBadRequest, "reason must be between 10 and 4000 characters")
+		return
+	}
+	if !models.ValidFlagAction(action) {
+		respondWithError(w, http.StatusBadRequest, "action must be none, monitor or suspend")
+		return
+	}
+
+	var targetRole, targetStatus string
+	if err := h.db.QueryRowContext(r.Context(), `SELECT role,status FROM users WHERE id=$1 AND deleted_at IS NULL`, targetUserID).Scan(&targetRole, &targetStatus); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			respondWithError(w, http.StatusNotFound, "user not found")
+			return
+		}
+		respondWithInternalError(w, err)
+		return
+	}
+	if targetRole == "admin" {
+		respondWithError(w, http.StatusForbidden, "administrator accounts cannot be flagged from this endpoint")
+		return
+	}
+
+	if action == "suspend" {
+		if strings.TrimSpace(input.Password) == "" {
+			respondWithError(w, http.StatusBadRequest, "re-enter your admin password to suspend an account")
+			return
+		}
+		var hash string
+		if err := h.db.QueryRowContext(r.Context(), `SELECT password_hash FROM users WHERE id=$1`, adminID).Scan(&hash); err != nil {
+			respondWithInternalError(w, err)
+			return
+		}
+		ok, err := utils.VerifyPassword(input.Password, hash)
+		if err != nil || !ok {
+			recordAudit(r, "admin.user_flag_stepup_failed", "UPDATE", "user", targetUserID, "Admin step-up password check failed before suspending account", false, nil)
+			respondWithError(w, http.StatusUnauthorized, "admin password is incorrect")
+			return
+		}
+	}
+
+	tx, err := h.db.BeginTx(r.Context(), nil)
+	if err != nil {
+		respondWithInternalError(w, err)
+		return
+	}
+	defer tx.Rollback()
+
+	flagID := utils.GenerateID()
+	if _, err = tx.ExecContext(r.Context(), `INSERT INTO customer_flags(id,reporter_id,reported_user_id,category,description,status,admin_feedback,reviewed_by,reviewed_at,account_action)
+		VALUES($1,$2,$3,$4,$5,'approved',$6,$2,now(),$7)`, flagID, adminID, targetUserID, category, reason, "Flagged by admin from the admin console", action); err != nil {
+		respondWithInternalError(w, err)
+		return
+	}
+	switch action {
+	case "monitor":
+		if _, err = tx.ExecContext(r.Context(), `INSERT INTO user_monitoring(user_id,flag_id,reason,added_by,active) VALUES($1,$2,$3,$4,true)
+			ON CONFLICT(user_id) DO UPDATE SET flag_id=EXCLUDED.flag_id,reason=EXCLUDED.reason,added_by=EXCLUDED.added_by,active=true,released_at=NULL,updated_at=now()`, targetUserID, flagID, reason, adminID); err != nil {
+			respondWithInternalError(w, err)
+			return
+		}
+	case "suspend":
+		if _, err = tx.ExecContext(r.Context(), `UPDATE users SET status='suspended',updated_at=now() WHERE id=$1`, targetUserID); err != nil {
+			respondWithInternalError(w, err)
+			return
+		}
+		if _, err = tx.ExecContext(r.Context(), `UPDATE auth_sessions SET revoked_at=now() WHERE user_id=$1 AND revoked_at IS NULL`, targetUserID); err != nil {
+			respondWithInternalError(w, err)
+			return
+		}
+		_, _ = tx.ExecContext(r.Context(), `UPDATE isps SET is_active=false,updated_at=now() WHERE id=$1`, targetUserID)
+		_, _ = tx.ExecContext(r.Context(), `UPDATE technicians SET is_available=false,updated_at=now() WHERE id=$1 OR user_id=$1`, targetUserID)
+	}
+	if err = tx.Commit(); err != nil {
+		respondWithInternalError(w, err)
+		return
+	}
+
+	recordAudit(r, "admin.user_flag", "UPDATE", "user", targetUserID,
+		"Admin flagged account ("+category+", action="+action+")", true,
+		map[string]interface{}{"flag_id": flagID, "category": category, "action": action, "target_user": targetUserID})
+	respondWithJSON(w, http.StatusCreated, dto.APIResponse{
+		Success: true,
+		Message: "account flagged",
+		Data:    map[string]interface{}{"flag_id": flagID, "action": action, "status": targetStatus},
+	})
+}
+
 func (h *AdminHandler) SettlementOutbox(w http.ResponseWriter, r *http.Request) {
 	status := strings.TrimSpace(r.URL.Query().Get("status"))
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
@@ -701,10 +828,10 @@ func (h *AdminHandler) DatabaseOverview(w http.ResponseWriter, r *http.Request) 
 	var totalJobs, pendingJobs, inProgressJobs, completedJobs int
 	_ = h.db.QueryRowContext(ctx, `SELECT 
 		count(*),
-		count(*) FILTER (WHERE status='pending'),
+		count(*) FILTER (WHERE status='pending' OR status='open'),
 		count(*) FILTER (WHERE status='in_progress' OR status='assigned'),
 		count(*) FILTER (WHERE status='completed')
-	FROM job_requests`).Scan(&totalJobs, &pendingJobs, &inProgressJobs, &completedJobs)
+	FROM service_requests WHERE deleted_at IS NULL`).Scan(&totalJobs, &pendingJobs, &inProgressJobs, &completedJobs)
 
 	stats["jobs"] = map[string]interface{}{
 		"total":       totalJobs,

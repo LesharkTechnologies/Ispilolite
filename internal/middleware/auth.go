@@ -41,12 +41,16 @@ func InitAuth(secret, iss string) {
 
 // GenerateJWT creates a new JWT for a given user ID and role.
 func GenerateJWT(userID, role string, expiryHours int) (string, error) {
-	expirationTime := time.Now().Add(time.Duration(expiryHours) * time.Hour)
+	now := time.Now().UTC()
+	expirationTime := now.Add(time.Duration(expiryHours) * time.Hour)
 	claims := &Claims{
-		UserID: userID,
-		Role:   role,
+		UserID:   userID,
+		Role:     role,
+		TokenUse: "access",
 		RegisteredClaims: jwt.RegisteredClaims{
 			ExpiresAt: jwt.NewNumericDate(expirationTime),
+			IssuedAt:  jwt.NewNumericDate(now),
+			NotBefore: jwt.NewNumericDate(now),
 			Issuer:    issuer,
 			Subject:   userID,
 		},
@@ -61,6 +65,15 @@ func GenerateJWT(userID, role string, expiryHours int) (string, error) {
 func AuthMiddleware(requiredRole string) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if requiredRole == "admin" {
+				// Sensitive admin data must never be cached or embedded by browsers,
+				// proxies, crash pages, or customer-facing shells.
+				w.Header().Set("Cache-Control", "no-store, max-age=0")
+				w.Header().Set("Pragma", "no-cache")
+				w.Header().Set("X-Content-Type-Options", "nosniff")
+				w.Header().Set("X-Frame-Options", "DENY")
+				w.Header().Set("Referrer-Policy", "no-referrer")
+			}
 			tokenString, err := extractTokenFromHeader(r)
 			if err != nil {
 				http.Error(w, "Unauthorized: "+err.Error(), http.StatusUnauthorized)

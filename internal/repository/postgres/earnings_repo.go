@@ -35,6 +35,10 @@ func (r *EarningsRepository) Dashboard(ctx context.Context, technicianID string,
 		}
 		result.Series = append(result.Series, item)
 	}
+	if err = rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
 	if err = rows.Close(); err != nil {
 		return nil, err
 	}

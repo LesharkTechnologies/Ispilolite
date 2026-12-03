@@ -59,9 +59,10 @@ func (r *WarrantyRepository) CreateClaim(ctx context.Context, claim *models.Warr
 
 func (r *WarrantyRepository) List(ctx context.Context, userID, role string, limit int) ([]*models.WarrantyClaim, error) {
 	where := `w.customer_id=$1`
-	if role == "isp" {
+	switch role {
+	case "isp":
 		where = `(j.target_isp_id=$1 OR j.assigned_isp_id=$1)`
-	} else if role == "technician" {
+	case "technician":
 		where = `(j.target_technician_id=$1 OR j.assigned_technician_id=$1)`
 	}
 	rows, err := r.reader.QueryContext(ctx, `SELECT w.id,w.original_request_id,COALESCE(w.replacement_request_id::text,''),w.customer_id,w.description,w.photo_urls,w.status,w.resolution_note,w.created_at,w.updated_at FROM warranty_claims w JOIN service_requests j ON j.id=w.original_request_id WHERE `+where+` ORDER BY w.created_at DESC LIMIT $2`, userID, limit)

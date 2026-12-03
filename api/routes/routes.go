@@ -98,6 +98,14 @@ func SetupRouter() (http.Handler, *matching.MatchingService, error) {
 	if err != nil {
 		return nil, nil, err
 	}
+	supportReports, err := handlers.NewSupportReportHandler()
+	if err != nil {
+		return nil, nil, err
+	}
+	appContent, err := handlers.NewAppContentHandler()
+	if err != nil {
+		return nil, nil, err
+	}
 	location, err := handlers.NewLocationHandler()
 	if err != nil {
 		return nil, nil, err
@@ -131,6 +139,10 @@ func SetupRouter() (http.Handler, *matching.MatchingService, error) {
 		return nil, nil, err
 	}
 	promotion, err := handlers.NewPromotionHandler()
+	if err != nil {
+		return nil, nil, err
+	}
+	showcase, err := handlers.NewShowcaseHandler()
 	if err != nil {
 		return nil, nil, err
 	}
@@ -289,9 +301,9 @@ func SetupRouter() (http.Handler, *matching.MatchingService, error) {
 	}
 
 	// Separate rate limiters: auth endpoints are much stricter.
-	authLimiter := middleware.NewRateLimiter(database.GetRedis(), 5, time.Minute)  // 5/min for register/OTP
+	authLimiter := middleware.NewRateLimiter(database.GetRedis(), 5, time.Minute)    // 5/min for register/OTP
 	loginLimiter := middleware.NewRateLimiter(database.GetRedis(), 8, 5*time.Minute) // 8 attempts per 5 mins for login
-	apiLimiter := middleware.NewRateLimiter(database.GetRedis(), 300, time.Minute) // 300/min for standard API
+	apiLimiter := middleware.NewRateLimiter(database.GetRedis(), 300, time.Minute)   // 300/min for standard API
 
 	router.Use(stdMiddleware(middleware.SecurityHeaders()))
 	router.Use(stdMiddleware(middleware.StrictTransportSecurity(24 * time.Hour)))
@@ -301,6 +313,28 @@ func SetupRouter() (http.Handler, *matching.MatchingService, error) {
 	// Public health/metrics are not rate-limited.
 	router.GET("/health", func(c *gin.Context) { c.String(http.StatusOK, "ok") })
 	router.GET("/readyz", readiness)
+	router.GET("/.well-known/assetlinks.json", func(c *gin.Context) {
+		pkg := getenv("ANDROID_APP_PACKAGE", "ke.co.ispilo.lite")
+		raw := strings.TrimSpace(os.Getenv("ANDROID_APP_LINK_SHA256"))
+		if raw == "" {
+			c.JSON(http.StatusOK, []any{})
+			return
+		}
+		var fps []string
+		for _, p := range strings.Split(raw, ",") {
+			if s := strings.TrimSpace(p); s != "" {
+				fps = append(fps, s)
+			}
+		}
+		c.JSON(http.StatusOK, []gin.H{{
+			"relation": []string{"delegate_permission/common.handle_all_urls"},
+			"target": gin.H{
+				"namespace":                "android_app",
+				"package_name":             pkg,
+				"sha256_cert_fingerprints": fps,
+			},
+		}})
+	})
 	// /metrics is private: guarded by METRICS_TOKEN in production (404 when
 	// unset) and open only for local development.
 	metricsHandler := middleware.MetricsGuard(getenv("METRICS_TOKEN", ""), getenv("ENVIRONMENT", "development"))(monitoring.Handler())
@@ -320,6 +354,13 @@ func SetupRouter() (http.Handler, *matching.MatchingService, error) {
 		return nil, nil, err
 	}
 	api.GET("/i18n/:locale", stdHandler(handlers.Translations))
+	// Public, DB-backed legal/help content and app version metadata. These
+	// must work before sign-in and for the web client.
+	api.GET("/content/pages", stdHandler(appContent.ListPages))
+	api.GET("/content/pages/:slug", stdHandler(appContent.GetPage))
+	api.GET("/app/releases", stdHandler(appContent.ListReleases))
+	api.GET("/app/release", stdHandler(appContent.LatestRelease))
+	api.GET("/app/version", stdHandler(appContent.LatestRelease))
 
 	// Register /api/v1/search/* routes on the main API (ES fast path +
 	// Postgres fallback). Requires the search service to have been created
@@ -344,6 +385,7 @@ func SetupRouter() (http.Handler, *matching.MatchingService, error) {
 	authGroup.POST("/logout", stdHandler(authHandlerInst.Logout))
 	authGroup.POST("/forgot-password", stdMiddleware(authLimiter.Middleware), stdHandler(authHandlerInst.ForgotPassword))
 	authGroup.POST("/reset-password", stdMiddleware(authLimiter.Middleware), stdHandler(authHandlerInst.ResetPassword))
+	api.PUT("/my/password", authHandler("", authHandlerInst.ChangePassword))
 
 	// Social follows connect users of any role. This does not grant employment,
 	// job access, or ISP membership to the followed account.
@@ -373,6 +415,8 @@ func SetupRouter() (http.Handler, *matching.MatchingService, error) {
 	api.POST("/media/upload-signature", authHandler("", mediaHandler.Signature))
 	api.POST("/media/upload", authHandler("", mediaHandler.Upload))
 	api.GET("/speed-tests/isps", stdHandler(speedTestHandler.ISPOptions))
+	api.GET("/speed-tests/payload", stdHandler(speedTestHandler.Payload))
+	api.POST("/speed-tests/payload", stdHandler(speedTestHandler.PayloadUpload))
 	api.POST("/speed-tests", gin.WrapH(middleware.OptionalAuthMiddleware()(http.HandlerFunc(speedTestHandler.Create))))
 	api.GET("/my/speed-tests", authHandlerByRole(map[string]http.HandlerFunc{
 		"customer": speedTestHandler.Mine, "technician": speedTestHandler.Mine, "isp": speedTestHandler.Mine,
@@ -409,6 +453,7 @@ func SetupRouter() (http.Handler, *matching.MatchingService, error) {
 	api.GET("/cards/customers-with-jobs", stdHandler(cardsHandler.ListCustomersWithJobs))
 	api.GET("/cards/jobs", stdHandler(cardsHandler.ListJobs))
 	api.GET("/cards/overview", stdHandler(cardsHandler.Overview))
+	api.GET("/market-summary", stdHandler(cardsHandler.MarketSummary))
 	api.GET("/ecommerce/directory", stdHandler(cardsHandler.Overview))
 
 	api.GET("/geo/locations/search", stdHandler(location.SearchLocations))
@@ -430,9 +475,11 @@ func SetupRouter() (http.Handler, *matching.MatchingService, error) {
 	api.DELETE("/matches/:id/decline", authHandlerByRole(map[string]http.HandlerFunc{"isp": matchingHandler.Decline, "technician": matchingHandler.Decline}))
 
 	api.GET("/public/quotations/:code", stdHandler(quotation.Public))
+	api.GET("/public/quotations/:code/pdf", stdHandler(quotation.PublicDownload))
 	api.POST("/quotations", idempotentAuthHandler("", quotation.Finalize, idempotencyStore))
 	api.GET("/quotations", authHandler("", quotation.List))
 	api.GET("/quotations/:id", authHandler("", quotation.Get))
+	api.PUT("/quotations/:id", authHandlerByRole(map[string]http.HandlerFunc{"isp": quotation.Update, "technician": quotation.Update}))
 	api.GET("/documents/:id/download", authHandler("", quotation.DownloadDocument))
 	api.POST("/quotations/:id/respond", authHandler("customer", quotation.Respond))
 	api.GET("/quotation-units", authHandler("", quotation.Units))
@@ -443,10 +490,10 @@ func SetupRouter() (http.Handler, *matching.MatchingService, error) {
 	api.GET("/my/business-profile", authHandler("", admin.MyBusinessProfile))
 	api.PUT("/my/business-profile", authHandler("", admin.MyBusinessProfile))
 
-	api.POST("/installations", idempotentAuthHandler("customer", client.CreateInstallation, idempotencyStore))
+	api.POST("/installations", idempotentAuthHandlerByRole(map[string]http.HandlerFunc{"customer": client.CreateInstallation, "isp": client.CreateInstallation, "technician": client.CreateInstallation}, idempotencyStore))
 	api.PUT("/installations/*path", authHandler("isp", ispEndpoints.UpdateInstallation))
 	api.GET("/my/jobs", authHandlerByRole(map[string]http.HandlerFunc{"customer": client.GetJobs, "isp": ispEndpoints.GetJobs}))
-	api.POST("/my/jobs", idempotentAuthHandler("customer", client.CreateJob, idempotencyStore))
+	api.POST("/my/jobs", idempotentAuthHandlerByRole(map[string]http.HandlerFunc{"customer": client.CreateJob, "isp": client.CreateJob, "technician": client.CreateJob}, idempotencyStore))
 	api.GET("/my/jobs/:id", authHandlerByRole(map[string]http.HandlerFunc{"customer": client.GetJobApplications, "isp": ispEndpoints.GetJob}))
 	api.PUT("/my/jobs/:id", authHandler("customer", client.AssignJob))
 	api.PATCH("/my/jobs/:id", authHandler("customer", client.SetJobAvailability))
@@ -499,7 +546,7 @@ func SetupRouter() (http.Handler, *matching.MatchingService, error) {
 	api.PUT("/my/requests/:id/assign-technician", authHandler("isp", ispEndpoints.AssignTechnician))
 	api.GET("/technicians/:id/profile", stdHandler(technician.GetPublicProfile))
 	api.GET("/technicians/:id/availability", stdHandler(availabilityHandler.Slots))
-	api.POST("/technicians/:id/requests", authHandler("customer", technician.CreateJobRequest))
+	api.POST("/technicians/:id/requests", authHandlerByRole(map[string]http.HandlerFunc{"customer": technician.CreateJobRequest, "isp": technician.CreateJobRequest, "technician": technician.CreateJobRequest}))
 	api.POST("/technicians/:id/reviews", authHandler("customer", technician.CreateTechnicianReview))
 	api.GET("/technicians/:id/reviews", stdHandler(technician.GetTechnicianReviews))
 	api.DELETE("/reviews/:id", authHandler("", technician.DeleteReview))
@@ -518,6 +565,15 @@ func SetupRouter() (http.Handler, *matching.MatchingService, error) {
 	api.POST("/my/portfolio/posts", authHandler("technician", technician.CreatePortfolioPost))
 	api.PUT("/my/portfolio/posts/:id", authHandler("technician", technician.UpdatePortfolioPost))
 	api.DELETE("/my/portfolio/posts/:id", authHandler("technician", technician.DeletePortfolioPost))
+
+	// Provider Showcase Posts & Comments (ISPs & Technicians)
+	api.GET("/posts/user/:id", stdHandler(showcase.GetUserPosts))
+	api.POST("/posts", authHandler("", showcase.CreatePost))
+	api.DELETE("/posts/:id", authHandler("", showcase.DeletePost))
+	api.POST("/posts/:id/like", authHandler("", showcase.ToggleLike))
+	api.GET("/posts/:id/comments", stdHandler(showcase.GetComments))
+	api.POST("/posts/:id/comments", authHandler("", showcase.AddComment))
+	api.DELETE("/posts/comments/:id", authHandler("", showcase.DeleteComment))
 
 	api.GET("/my/packages", authHandler("isp", ispEndpoints.ListMyPackages))
 	api.POST("/my/packages", authHandler("isp", ispEndpoints.CreatePackage))
@@ -551,6 +607,8 @@ func SetupRouter() (http.Handler, *matching.MatchingService, error) {
 	api.DELETE("/my/notifications/:id", authHandler("isp", notificationsHandler.Delete))
 	api.GET("/my/notifications/stream", authHandler("", ispEndpoints.StreamNotifications))
 	api.GET("/notifications", authHandler("", notificationsHandler.List))
+	api.POST("/realtime/socket-ticket", authHandler("", handlers.IssueRealtimeTicket))
+	api.GET("/notifications/socket", stdHandler(notificationsHandler.Socket))
 	api.DELETE("/notifications", authHandler("", notificationsHandler.Clear))
 	api.GET("/notifications/unread-count", authHandler("", notificationsHandler.UnreadCount))
 	api.PUT("/notifications/read-all", authHandler("", notificationsHandler.ReadAll))
@@ -560,6 +618,7 @@ func SetupRouter() (http.Handler, *matching.MatchingService, error) {
 	api.GET("/available-jobs", authHandlerByRole(map[string]http.HandlerFunc{"technician": technician.GetAvailableJobs, "isp": technician.GetAvailableJobs}))
 	api.GET("/my/technician-jobs", authHandler("technician", technician.GetJobs))
 	api.GET("/my/earnings", authHandler("technician", earningsHandler.Dashboard))
+	api.GET("/jobs/:id", authHandlerByRole(map[string]http.HandlerFunc{"customer": client.GetParticipantJob, "technician": client.GetParticipantJob, "isp": client.GetParticipantJob}))
 	api.POST("/jobs/:id/apply", authHandlerByRole(map[string]http.HandlerFunc{"isp": technician.ApplyToJob, "technician": technician.ApplyToJob}))
 	api.PUT("/jobs/:id", authHandlerByRole(map[string]http.HandlerFunc{"isp": technician.UpdateJobStatus, "technician": technician.UpdateJobStatus}))
 	api.GET("/jobs/:id/stream", authHandler("", realtimeHandler.JobStream))
@@ -580,6 +639,9 @@ func SetupRouter() (http.Handler, *matching.MatchingService, error) {
 	api.GET("/jobs/:id/messages", authHandler("", chatHandler.List))
 	api.POST("/jobs/:id/messages", authHandler("", chatHandler.Send))
 	api.POST("/jobs/:id/messages/read", authHandler("", chatHandler.MarkRead))
+	api.GET("/jobs/:id/messages/socket", stdHandler(chatHandler.Socket))
+	api.GET("/chat/socket", stdHandler(chatHandler.UserSocket))
+	api.GET("/my/conversations", authHandler("", chatHandler.Conversations))
 	api.DELETE("/jobs/messages/:id", authHandler("", chatHandler.Delete))
 	api.DELETE("/chat/messages/:id", authHandler("", chatHandler.Delete))
 	api.POST("/jobs/:id/payments", idempotentAuthHandler("customer", paymentHandler.Initiate, idempotencyStore))
@@ -626,22 +688,88 @@ func SetupRouter() (http.Handler, *matching.MatchingService, error) {
 	api.POST("/admin/promotions/:id/reject", authHandler("admin", promotion.AdminReject))
 	api.POST("/admin/promotions/:id/payments/:payment_id/confirm", authHandler("admin", promotion.AdminConfirmPayment))
 	api.GET("/billing-systems", stdHandler(billing.List))
+	api.GET("/billing-systems/matches", authHandler("", billing.DirectoryMatches))
+	api.GET("/billing-systems/:id/related", stdHandler(billing.RelatedBillingSystems))
+	api.GET("/billing-systems/:id/announcements", stdHandler(billing.Announcements))
+	api.POST("/billing-systems/:id/announcements", authHandler("", billing.CreateAnnouncement))
 	api.GET("/billing-systems/:id", stdHandler(billing.Get))
+	api.GET("/billing-providers", stdHandler(billing.Providers))
+	api.GET("/billing-providers/:id", stdHandler(billing.Provider))
+	api.PUT("/billing-providers/:id", authHandler("", billing.UpdateProvider))
 	api.POST("/billing-systems", authHandler("", billing.Create))
 	api.PUT("/billing-systems/:id", authHandler("", billing.Update))
+	api.PATCH("/billing-systems/:id", authHandler("", billing.Update))
 	api.POST("/billing-systems/:id/archive", authHandler("", billing.Archive))
+	api.GET("/billing-systems/:id/my-permissions", authHandler("", billing.MyPermissions))
+	api.GET("/me/provider-access", authHandler("", billing.ProviderAccess))
+	api.GET("/provider/me/billing-systems", authHandler("", billing.ProviderSystems))
+	api.GET("/provider/:id/profile", authHandler("", billing.ProviderProfile))
+	api.GET("/provider/:id/members", authHandler("", billing.ProviderMembers))
+	api.GET("/provider/:id/audit-activity", authHandler("", billing.ProviderAuditActivity))
+	api.POST("/provider/:id/invitations", authHandler("", billing.InviteProviderMember))
+	api.POST("/provider-invitations/:id/accept", authHandler("", billing.AcceptProviderInvitation))
+	api.DELETE("/provider/:id/members/:member_id", authHandler("", billing.RemoveProviderMember))
+	api.POST("/billing-systems/:id/invitations", authHandler("", billing.InviteSystemMember))
+	api.POST("/billing-system-invitations/:id/accept", authHandler("", billing.AcceptSystemInvitation))
+	api.GET("/isp/me/billings", authHandler("", billing.MyBillings))
+	api.POST("/isp/me/billings", authHandler("", billing.AddMyBilling))
+	api.DELETE("/isp/me/billings/:id", authHandler("", billing.RemoveMyBilling))
+	api.PATCH("/isp/me/billings/:id/primary", authHandler("", billing.PrimaryMyBilling))
+	api.POST("/billing-systems/:id/votes", authHandler("", billing.Vote))
+	api.GET("/billing-systems/:id/votes/me", authHandler("", billing.MyVote))
+	api.DELETE("/billing-systems/:id/votes", authHandler("", billing.DeleteVote))
 	api.GET("/billing-systems/:id/pricing", stdHandler(billing.Pricing))
 	api.PUT("/billing-systems/:id/pricing", authHandler("", billing.UpsertPricing))
 	api.GET("/billing-systems/:id/reviews", stdHandler(billing.Reviews))
 	api.POST("/billing-systems/:id/reviews", authHandler("", billing.CreateReview))
 	api.POST("/billing-systems/:id/reviews/:review_id/reply", authHandler("", billing.ReplyReview))
 	api.POST("/billing-systems/:id/flags", authHandler("", billing.Flag))
-	api.POST("/billing-systems/:id/claims", authHandler("", billing.Claim))
-	api.PUT("/billing-systems/:id/verification", authHandler("admin", billing.Verify))
+	api.POST("/billing-systems/:id/claims", authHandler("", billing.CreateOwnershipClaim))
+	api.GET("/billing-claims", authHandler("", billing.MyClaims))
+	api.GET("/billing-claims/received", authHandler("", billing.ReceivedClaims))
+	api.GET("/billing-claims/:id", authHandler("", billing.GetClaim))
+	api.POST("/billing-claims/:id/dispute", authHandler("", billing.RespondClaim))
+	api.POST("/billing-claims/:id/approve-transfer", authHandler("", billing.RespondClaim))
+	api.POST("/billing-claims/:id/report-abuse", authHandler("", billing.RespondClaim))
+	api.POST("/billing-claims/:id/withdraw", authHandler("", billing.WithdrawClaim))
+	api.POST("/billing-claims/:id/evidence", authHandler("", billing.ClaimEvidence))
+	api.POST("/billing-claims/:id/appeal", authHandler("", billing.AppealClaim))
+	api.GET("/billing-systems/:id/protection", stdHandler(billing.Protection))
+	api.GET("/billing-systems/:id/protections", stdHandler(billing.SystemProtections))
+	api.GET("/my/billing-notifications/preferences", authHandler("", billing.NotificationPreferences))
+	api.PUT("/my/billing-notifications/preferences", authHandler("", billing.UpdateNotificationPreferences))
+	api.POST("/billing-systems/:id/protection-orders", authHandler("", billing.CreateProtectionOrder))
+	api.POST("/billing-protection-payments/webhooks/:provider", stdHandler(billing.ProtectionPaymentWebhook))
+	api.PUT("/billing-systems/:id/verification", authHandler("admin", billing.VerifyOwnership))
+	api.GET("/admin/content/pages", authHandler("admin", appContent.AdminListPages))
+	api.POST("/support-reports", authHandler("", supportReports.Create))
+	api.GET("/my/support-reports", authHandler("", supportReports.Mine))
+	api.GET("/admin/support-reports", authHandler("admin", supportReports.AdminList))
+	api.PATCH("/admin/support-reports/:id", authHandler("admin", supportReports.AdminUpdate))
+	api.GET("/admin/content/pages/:id", authHandler("admin", appContent.AdminGetPage))
+	api.POST("/admin/content/pages", authHandler("admin", appContent.AdminCreatePage))
+	api.PUT("/admin/content/pages/:id", authHandler("admin", appContent.AdminUpdatePage))
+	api.DELETE("/admin/content/pages/:id", authHandler("admin", appContent.AdminDeletePage))
+	api.GET("/admin/app-releases", authHandler("admin", appContent.AdminListReleases))
+	api.POST("/admin/app-releases", authHandler("admin", appContent.AdminCreateRelease))
+	api.PUT("/admin/app-releases/:id", authHandler("admin", appContent.AdminUpdateRelease))
+	api.POST("/admin/app-releases/:id/publish", authHandler("admin", appContent.AdminPublishRelease))
+	api.POST("/admin/app-releases/:id/archive", authHandler("admin", appContent.AdminArchiveRelease))
 	api.GET("/admin/billing-flags", authHandler("admin", billing.AdminFlags))
 	api.PATCH("/admin/billing-flags/:id", authHandler("admin", billing.ResolveFlag))
-	api.GET("/admin/billing-claims", authHandler("admin", billing.AdminClaims))
+	api.GET("/admin/billing-claims", authHandler("admin", billing.AdminClaimsV2))
 	api.PATCH("/admin/billing-claims/:id", authHandler("admin", billing.ResolveClaim))
+	api.GET("/admin/billing-claims/:id", authHandler("admin", billing.GetClaim))
+	api.POST("/admin/billing-claims/:id/decision", authHandler("admin", billing.DecideClaim))
+	api.POST("/admin/billing-claims/:id/request-evidence", authHandler("admin", billing.RequestClaimEvidence))
+	api.GET("/admin/billing-protections", authHandler("admin", billing.AdminProtections))
+	api.GET("/admin/billing-protections/pending", authHandler("admin", billing.PendingProtections))
+	api.POST("/admin/billing-protections/:id/activate", authHandler("admin", billing.ActivateProtection))
+	api.POST("/admin/billing-protections/:id/suspend", authHandler("admin", billing.ChangeProtectionStatus))
+	api.POST("/admin/billing-protections/:id/revoke", authHandler("admin", billing.ChangeProtectionStatus))
+	api.GET("/admin/billing/notifications/metrics", authHandler("admin", billing.AdminDeliveryMetrics))
+	api.GET("/admin/billing/notifications/deliveries", authHandler("admin", billing.AdminListDeliveries))
+	api.POST("/admin/billing/notifications/deliveries/:id/retry", authHandler("admin", billing.AdminRetryDelivery))
 	api.POST("/admin/users", authHandler("admin", admin.CreateUser))
 	api.GET("/admin/users", authHandler("admin", admin.ListUsers))
 	api.PATCH("/admin/users/:id", authHandler("admin", admin.UpdateUser))
@@ -649,6 +777,7 @@ func SetupRouter() (http.Handler, *matching.MatchingService, error) {
 	api.PUT("/admin/users/:id/account-type", authHandler("admin", admin.ChangeUserAccountType))
 	api.PATCH("/admin/users/:id/role", authHandler("admin", admin.ChangeUserAccountType))
 	api.PATCH("/admin/users/:id/status", authHandler("admin", admin.SetUserStatus))
+	api.POST("/admin/users/:id/flag", authHandler("admin", admin.FlagUser))
 	api.GET("/admin/settlements/outbox", authHandler("admin", admin.SettlementOutbox))
 	api.POST("/admin/settlements/outbox/:id/retry", authHandler("admin", admin.RetrySettlement))
 	api.GET("/admin/tax-rates", authHandler("admin", admin.TaxRates))
@@ -726,14 +855,48 @@ func idempotentAuthHandler(role string, handler http.HandlerFunc, store *idempot
 	return gin.WrapH(middleware.AuthMiddleware(role)(store.Middleware(handler)))
 }
 
-func authHandlerByRole(handlersByRole map[string]http.HandlerFunc) gin.HandlerFunc {
-	return gin.WrapH(middleware.AuthMiddleware("")(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+func idempotentAuthHandlerByRole(handlersByRole map[string]http.HandlerFunc, store *idempotency.GuardedStore) gin.HandlerFunc {
+	dispatch := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		role, _ := r.Context().Value("userRole").(string)
-		if handler := handlersByRole[role]; handler != nil {
+		cleanRole := strings.ToLower(strings.TrimSpace(role))
+		if handler := handlersByRole[cleanRole]; handler != nil {
 			handler(w, r)
 			return
 		}
-		if role == "admin" {
+		if cleanRole == "both" {
+			if handler := handlersByRole["isp"]; handler != nil {
+				handler(w, r)
+				return
+			}
+			if handler := handlersByRole["technician"]; handler != nil {
+				handler(w, r)
+				return
+			}
+		}
+		http.Error(w, "request role is not allowed", http.StatusForbidden)
+	})
+	return gin.WrapH(middleware.AuthMiddleware("")(store.Middleware(dispatch)))
+}
+
+func authHandlerByRole(handlersByRole map[string]http.HandlerFunc) gin.HandlerFunc {
+	return gin.WrapH(middleware.AuthMiddleware("")(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		role, _ := r.Context().Value("userRole").(string)
+		cleanRole := strings.ToLower(strings.TrimSpace(role))
+		if handler := handlersByRole[cleanRole]; handler != nil {
+			handler(w, r)
+			return
+		}
+		if cleanRole == "both" {
+			if handler := handlersByRole["isp"]; handler != nil {
+				handler(w, r)
+				return
+			}
+			if handler := handlersByRole["technician"]; handler != nil {
+				handler(w, r)
+				return
+			}
+		}
+		if cleanRole == "admin" {
 			// Super administrators have access to all user endpoints.
 			// Respect ?as=role if provided; otherwise fall back to available handler.
 			asRole := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("as")))
@@ -754,6 +917,17 @@ func authHandlerByRole(handlersByRole map[string]http.HandlerFunc) gin.HandlerFu
 					handler(w, r)
 					return
 				}
+			}
+		}
+		// Graceful fallback for authenticated users
+		if handler := handlersByRole["customer"]; handler != nil {
+			handler(w, r)
+			return
+		}
+		for _, handler := range handlersByRole {
+			if handler != nil {
+				handler(w, r)
+				return
 			}
 		}
 		http.Error(w, "forbidden", http.StatusForbidden)

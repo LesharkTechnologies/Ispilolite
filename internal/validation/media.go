@@ -17,7 +17,7 @@ func MediaURLs(values []string, max int) ([]string, error) {
 	if len(values) > max {
 		return nil, fmt.Errorf("at most %d media URLs are allowed", max)
 	}
-	allowed := []string{"media.ispilo.co.ke"}
+	allowed := []string{"lite.ispilo.co.ke", "media.ispilo.co.ke"}
 	if publicBase := strings.TrimSpace(os.Getenv("R2_PUBLIC_BASE_URL")); publicBase != "" {
 		if parsed, err := url.Parse(publicBase); err == nil && parsed.Hostname() != "" {
 			allowed = append(allowed, strings.ToLower(parsed.Hostname()))

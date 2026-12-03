@@ -249,8 +249,16 @@ func TestCompanyTechniciansAndCrossRoleFollows(t *testing.T) {
 		t.Fatal(err)
 	}
 	manager, err := billingRepo.Manager(context.Background(), billing.ID, ispID)
+	if err != nil || manager {
+		t.Fatalf("registrant must not automatically manage a listing: manager=%v err=%v", manager, err)
+	}
+	// Ownership is granted only after an independent verification decision.
+	if err := billingRepo.AdminVerifyListing(context.Background(), billing.ID, otherISP, ispID, "example.com", "+254700000000", "CI evidence: official domain and support phone confirmed", "verified"); err != nil {
+		t.Fatalf("admin ownership verification failed: %v", err)
+	}
+	manager, err = billingRepo.Manager(context.Background(), billing.ID, ispID)
 	if err != nil || !manager {
-		t.Fatal(err)
+		t.Fatalf("verified owner should manage the listing: manager=%v err=%v", manager, err)
 	}
 	price := 100.0
 	billing.Pricing = append(billing.Pricing, &models.BillingPrice{ServiceType: "hotspot", Currency: "KES", BillingPeriod: "monthly", Amount: &price, SetupFee: 0, Available: true})

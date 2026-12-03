@@ -78,7 +78,7 @@ func (r *installationRepo) GetInstallationsByClientID(clientID string) ([]*model
 		installations = append(installations, &installation)
 	}
 
-	return installations, nil
+	return installations, rows.Err()
 }
 
 func (r *installationRepo) GetInstallationsByISPID(ispID string) ([]*models.Installation, error) {
@@ -112,7 +112,7 @@ func (r *installationRepo) GetInstallationsByISPID(ispID string) ([]*models.Inst
 		installations = append(installations, &installation)
 	}
 
-	return installations, nil
+	return installations, rows.Err()
 }
 
 func (r *installationRepo) GetInstallationByID(installationID string) (*models.Installation, error) {
@@ -147,7 +147,7 @@ func (r *installationRepo) UpdateInstallation(installation *models.Installation)
 	if installation.Status == "completed" {
 		completionGate = " AND EXISTS(SELECT 1 FROM installation_proofs p WHERE p.request_id=service_requests.id AND p.customer_confirmed_at IS NOT NULL AND jsonb_array_length(p.photo_urls)>=1 AND p.device_serial<>'' AND p.checklist <> '{}'::jsonb)"
 	}
-	result, err := r.dbWriter.Exec(`UPDATE service_requests SET status=$1,assigned_isp_id=$5,assigned_technician_id=COALESCE(NULLIF($2,'')::uuid,assigned_technician_id),is_available=false,completed_at=CASE WHEN $1='completed' THEN now() ELSE completed_at END,updated_at=$3 WHERE id=$4 AND (target_isp_id=$5 OR assigned_isp_id=$5) AND request_type='internet' AND status=ANY(string_to_array($6,',')) AND deleted_at IS NULL`+completionGate, installation.Status, installation.TechnicianID, installation.UpdatedAt, installation.ID, installation.IspID, allowed)
+	result, err := r.dbWriter.Exec(`UPDATE service_requests SET status=$1,assigned_isp_id=$5,assigned_technician_id=COALESCE(NULLIF($2,'')::uuid,assigned_technician_id),is_available=false,completed_at=CASE WHEN $1='completed' THEN now() ELSE completed_at END,updated_at=$3 WHERE id=$4 AND (target_isp_id=$5 OR assigned_isp_id=$5 OR EXISTS (SELECT 1 FROM matches m WHERE m.request_id=service_requests.id AND m.provider_id=$5)) AND request_type='internet' AND status=ANY(string_to_array($6,',')) AND deleted_at IS NULL`+completionGate, installation.Status, installation.TechnicianID, installation.UpdatedAt, installation.ID, installation.IspID, allowed)
 	if err != nil {
 		return err
 	}
@@ -158,6 +158,11 @@ func (r *installationRepo) UpdateInstallation(installation *models.Installation)
 	if affected == 0 {
 		return sql.ErrNoRows
 	}
+	_, _ = r.dbWriter.Exec(`INSERT INTO notifications (id,user_id,type,title,message,data,created_at)
+		SELECT gen_random_uuid(),customer_id,'installation_status','Installation update',
+		CASE WHEN $1='completed' THEN 'Your installation was marked complete.' ELSE 'Your ISP updated the installation request.' END,
+		jsonb_build_object('request_id',$2,'status',$1),now()
+		FROM service_requests WHERE id=$2`, installation.Status, installation.ID)
 	if installation.Status == "completed" {
 		_, _ = r.dbWriter.Exec(`UPDATE technicians SET jobs_done=jobs_done+1,updated_at=now() WHERE user_id=(SELECT assigned_technician_id FROM service_requests WHERE id=$1)`, installation.ID)
 		_, _ = r.dbWriter.Exec(`UPDATE work_engagements SET status='completed',ended_at=now() WHERE request_id=$1 AND status='active'`, installation.ID)

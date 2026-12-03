@@ -464,6 +464,9 @@ func (r *SpeedTestRepository) ListCountyBenchmarks(ctx context.Context, year, mo
 		}
 		items = append(items, b)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 
 	// 2. If pre-aggregated table has no rows for this month, aggregate live from speed_tests
 	if len(items) == 0 {
@@ -494,6 +497,9 @@ func (r *SpeedTestRepository) ListCountyBenchmarks(ctx context.Context, year, mo
 				return nil, err
 			}
 			items = append(items, b)
+		}
+		if err := liveRows.Err(); err != nil {
+			return nil, err
 		}
 	}
 
@@ -538,5 +544,5 @@ func (r *SpeedTestRepository) ListTownStats(ctx context.Context, county string, 
 		items = append(items, stats)
 	}
 
-	return items, nil
+	return items, rows.Err()
 }

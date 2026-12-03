@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"strconv"
+	"time"
 
 	"ispilolite/api/dto"
 	"ispilolite/internal/repository/postgres"
@@ -13,6 +14,48 @@ import (
 
 type NotificationHandler struct {
 	repository *postgres.NotificationRepositoryAdapter
+}
+
+func (h *NotificationHandler) Socket(w http.ResponseWriter, r *http.Request) {
+	identity, authenticated := consumeRealtimeTicket(r)
+	if !authenticated {
+		respondWithErrorRaw(w, http.StatusUnauthorized, "invalid or expired socket ticket")
+		return
+	}
+	connection, err := chatSocketUpgrader.Upgrade(w, r, nil)
+	if err != nil {
+		return
+	}
+	defer connection.Close()
+	updates, unsubscribe := notifications.Default.Subscribe(identity.userID)
+	defer unsubscribe()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			if _, _, readErr := connection.ReadMessage(); readErr != nil {
+				return
+			}
+		}
+	}()
+	keepAlive := time.NewTicker(20 * time.Second)
+	defer keepAlive.Stop()
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-done:
+			return
+		case <-keepAlive.C:
+			if connection.WriteJSON(map[string]string{"event": "ping"}) != nil {
+				return
+			}
+		case payload, ok := <-updates:
+			if !ok || connection.WriteMessage(1, payload) != nil {
+				return
+			}
+		}
+	}
 }
 
 func NewNotificationHandler() (*NotificationHandler, error) {

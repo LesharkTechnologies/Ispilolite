@@ -24,6 +24,7 @@ type ISP struct {
 	TechniciansAvailable int           `json:"technicians_available" db:"technicians_available"`
 	AvgResponseTime      int           `json:"avg_response_time" db:"avg_response_time"`
 	AvgPrice             float64       `json:"avg_price" db:"avg_price"`
+	JobsDone             int           `json:"jobs_done" db:"jobs_done"`
 	County               string        `json:"county" db:"county"`
 	SubCounty            string        `json:"sub_county" db:"sub_county"`
 	Village              string        `json:"village" db:"village"`

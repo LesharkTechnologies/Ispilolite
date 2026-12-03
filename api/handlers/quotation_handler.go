@@ -45,10 +45,31 @@ func (h *QuotationHandler) Finalize(w http.ResponseWriter, r *http.Request) {
 	}
 	base := strings.TrimRight(strings.TrimSpace(os.Getenv("QUOTATION_PUBLIC_BASE_URL")), "/")
 	if base == "" {
-		base = "https://quotations.ispilo.co.ke"
+		base = "https://lite.ispilo.co.ke/quotation"
 	}
 	recordAudit(r, "quotation.create", "CREATE", "quotation", q.ID, "Quotation created and finalized with code "+q.PublicCode, true, map[string]interface{}{"quotation_id": q.ID, "public_code": q.PublicCode})
 	respondWithJSON(w, 201, dto.APIResponse{Success: true, Message: "quotation finalized", Data: map[string]interface{}{"quotation": q, "public_url": base + "/" + q.PublicCode}})
+}
+
+func (h *QuotationHandler) Update(w http.ResponseWriter, r *http.Request) {
+	role := userRoleFromContext(r.Context())
+	if role != "isp" && role != "technician" {
+		respondWithError(w, http.StatusForbidden, "only the issuing ISP or technician can edit a quotation")
+		return
+	}
+	id := pathParam(r.URL.Path, "/api/v1/quotations/")
+	var req dto.FinalizeQuotationRequest
+	if decodeJSON(w, r, &req) != nil {
+		respondWithError(w, http.StatusBadRequest, "invalid quotation payload")
+		return
+	}
+	q, err := h.service.Update(userIDFromContext(r.Context()), role, id, req)
+	if err != nil {
+		h.respondError(w, err)
+		return
+	}
+	recordAudit(r, "quotation.update", "UPDATE", "quotation", q.ID, "Quotation contents and PDF regenerated", true, map[string]interface{}{"quotation_id": q.ID, "public_code": q.PublicCode})
+	respondWithJSON(w, http.StatusOK, dto.APIResponse{Success: true, Message: "quotation updated", Data: map[string]interface{}{"quotation": q}})
 }
 func (h *QuotationHandler) List(w http.ResponseWriter, r *http.Request) {
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
@@ -138,6 +159,33 @@ func (h *QuotationHandler) Public(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	respondWithJSON(w, 200, dto.APIResponse{Success: true, Data: q})
+}
+
+func (h *QuotationHandler) PublicDownload(w http.ResponseWriter, r *http.Request) {
+	code := pathParam(r.URL.Path, "/api/v1/public/quotations/")
+	code = strings.TrimSuffix(code, "/pdf")
+	q, err := h.service.GetPublic(code)
+	if err != nil || q.Document == nil {
+		respondWithError(w, 404, "quotation document not found")
+		return
+	}
+	docRoot := strings.TrimSpace(os.Getenv("DOCUMENT_STORAGE_ROOT"))
+	if docRoot == "" {
+		docRoot = "storage/documents"
+	}
+	if !isPathWithin(q.Document.StoragePath, docRoot) {
+		respondWithError(w, http.StatusForbidden, "document path is not accessible")
+		return
+	}
+	file, err := os.Open(q.Document.StoragePath)
+	if err != nil {
+		respondWithError(w, http.StatusNotFound, "document file not found")
+		return
+	}
+	defer file.Close()
+	w.Header().Set("Content-Type", q.Document.ContentType)
+	w.Header().Set("Content-Disposition", `inline; filename="`+q.Document.FileName+`"`)
+	http.ServeContent(w, r, q.Document.FileName, q.Document.CreatedAt, file)
 }
 func (h *QuotationHandler) Units(w http.ResponseWriter, r *http.Request) {
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))

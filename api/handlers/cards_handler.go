@@ -17,6 +17,7 @@ type cardsStore interface {
 	ListCustomerWithJobsCards(ctx context.Context, county string, limit int) ([]*models.CustomerWithJobsCard, error)
 	ListJobCards(ctx context.Context, county, town, serviceType string, limit int) ([]*models.JobCard, error)
 	GetMarketplaceCardsOverview(ctx context.Context, county string, limit int) (*models.MarketplaceCardsOverview, error)
+	GetMarketSummary(ctx context.Context, county, serviceType, period string) (*models.MarketSummary, error)
 }
 
 type CardsHandler struct {
@@ -126,4 +127,23 @@ func (h *CardsHandler) Overview(w http.ResponseWriter, r *http.Request) {
 		Success: true,
 		Data:    overview,
 	})
+}
+
+// MarketSummary returns privacy-safe demand, pricing, supply, completion, and
+// connection-speed aggregates for the public marketplace report.
+func (h *CardsHandler) MarketSummary(w http.ResponseWriter, r *http.Request) {
+	county := strings.TrimSpace(r.URL.Query().Get("county"))
+	serviceType := strings.TrimSpace(r.URL.Query().Get("service_type"))
+	period := strings.TrimSpace(r.URL.Query().Get("period"))
+	if len(county) > 120 || len(serviceType) > 120 || len(period) > 16 {
+		respondWithErrorRaw(w, http.StatusBadRequest, "invalid market summary filters")
+		return
+	}
+
+	summary, err := h.repo.GetMarketSummary(r.Context(), county, serviceType, period)
+	if err != nil {
+		respondWithInternalError(w, err)
+		return
+	}
+	respondWithJSON(w, http.StatusOK, dto.APIResponse{Success: true, Data: summary})
 }

@@ -24,18 +24,27 @@ const (
 	mediaMaxProfile   = 5 << 20
 	mediaMaxProof     = 15 << 20
 	mediaMaxPromotion = 10 << 20
-	mediaMaxChat      = 10 << 20
-	mediaMaxProxyBody = mediaMaxProof + 2<<20
+	mediaMaxChat      = 25 << 20
+	mediaMaxProxyBody = mediaMaxChat + 2<<20
 	r2UploadTTL       = 10 * time.Minute
 )
 
 var allowedMediaMIME = map[string]string{
-	"image/jpeg": ".jpg",
-	"image/jpg":  ".jpg",
-	"image/png":  ".png",
-	"image/webp": ".webp",
-	"image/heic": ".heic",
-	"image/heif": ".heif",
+	"image/jpeg":      ".jpg",
+	"image/jpg":       ".jpg",
+	"image/png":       ".png",
+	"image/webp":      ".webp",
+	"image/heic":      ".heic",
+	"image/heif":      ".heif",
+	"video/mp4":       ".mp4",
+	"video/quicktime": ".mov",
+	"video/webm":      ".webm",
+	"audio/mp4":       ".m4a",
+	"audio/aac":       ".aac",
+	"audio/mpeg":      ".mp3",
+	"audio/ogg":       ".ogg",
+	"audio/wav":       ".wav",
+	"audio/x-wav":     ".wav",
 }
 
 type mediaKind struct {
@@ -48,7 +57,7 @@ var mediaKinds = map[string]mediaKind{
 	"profile":            {Folder: "profiles", MaxBytes: mediaMaxProfile, Roles: mediaRoles("customer", "technician", "isp", "admin", "both")},
 	"installation_proof": {Folder: "installation-proofs", MaxBytes: mediaMaxProof, Roles: mediaRoles("technician", "isp", "admin", "both")},
 	"job_request":        {Folder: "job-requests", MaxBytes: mediaMaxProof, Roles: mediaRoles("customer", "admin", "both")},
-	"portfolio":          {Folder: "technician-portfolio", MaxBytes: mediaMaxProof, Roles: mediaRoles("technician", "admin", "both")},
+	"portfolio":          {Folder: "showcase-portfolio", MaxBytes: mediaMaxProof, Roles: mediaRoles("technician", "isp", "admin", "both")},
 	"promotion":          {Folder: "promotions", MaxBytes: mediaMaxPromotion, Roles: mediaRoles("isp", "admin", "both")},
 	"isp_logo":           {Folder: "isp-logos", MaxBytes: mediaMaxProfile, Roles: mediaRoles("isp", "admin", "both")},
 	"billing_logo":       {Folder: "billing-logos", MaxBytes: mediaMaxProfile, Roles: mediaRoles("isp", "admin", "both")},
@@ -208,7 +217,7 @@ func (h *MediaHandler) Upload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	detectedType := normalizeContentType(http.DetectContentType(data))
-	if _, ok := allowedMediaMIME[detectedType]; !ok && (requestedType == "image/heic" || requestedType == "image/heif") {
+	if _, ok := allowedMediaMIME[detectedType]; !ok && (requestedType == "image/heic" || requestedType == "image/heif" || strings.HasPrefix(requestedType, "audio/") || strings.HasPrefix(requestedType, "video/")) {
 		detectedType = requestedType
 	}
 	if _, ok := allowedMediaMIME[detectedType]; !ok {
@@ -445,6 +454,22 @@ func mimeFromFilename(filename string) string {
 		return "image/heic"
 	case ".heif":
 		return "image/heif"
+	case ".mp4":
+		return "video/mp4"
+	case ".mov":
+		return "video/quicktime"
+	case ".webm":
+		return "video/webm"
+	case ".m4a":
+		return "audio/mp4"
+	case ".aac":
+		return "audio/aac"
+	case ".mp3":
+		return "audio/mpeg"
+	case ".ogg":
+		return "audio/ogg"
+	case ".wav":
+		return "audio/wav"
 	default:
 		return ""
 	}

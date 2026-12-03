@@ -69,12 +69,87 @@ func NewClientHandler() (*ClientHandler, error) {
 }
 
 func (h *ClientHandler) GetProfile(w http.ResponseWriter, r *http.Request) {
-	u, err := h.users.GetUserByID(userIDFromContext(r.Context()))
+	uid := userIDFromContext(r.Context())
+	u, err := h.users.GetUserByID(uid)
 	if err != nil {
 		respondWithError(w, 404, "user not found")
 		return
 	}
-	respondWithJSON(w, 200, dto.APIResponse{Success: true, Data: u})
+
+	coverage := []string{}
+	if u.County != "" {
+		coverage = append(coverage, u.County)
+	}
+
+	data := map[string]any{
+		"id":                   u.ID,
+		"user_id":              u.ID,
+		"name":                 u.Name,
+		"username":             u.Username,
+		"display_name":         u.EffectiveDisplayName(),
+		"phone":                u.Phone,
+		"customer_care_number": u.Phone,
+		"email":                u.Email,
+		"role":                 u.Role,
+		"avatar_url":           u.AvatarURL,
+		"logo_url":             u.AvatarURL,
+		"county":               u.County,
+		"town":                 u.Town,
+		"sub_county":           u.Town,
+		"is_verified":          u.IsVerified,
+		"rating":               u.Rating,
+		"total_ratings":        u.TotalRatings,
+		"review_count":         u.TotalRatings,
+		"credit_balance":       u.CreditBalance,
+		"status":               u.Status,
+		"locale":               u.Locale,
+		"identity_status":      u.IdentityStatus,
+		"verified_name":        u.VerifiedName,
+		"coverage_areas":       coverage,
+		"working_counties":     coverage,
+		"description":          "",
+		"created_at":           u.CreatedAt,
+		"joined":               u.Joined,
+	}
+
+	// Enrich for technicians
+	if (u.Role == models.RoleTechnician || u.Role == models.RoleBoth) && h.db != nil {
+		var bio string
+		var price float64
+		var exp int
+		var avail bool
+		err := h.db.QueryRowContext(r.Context(), `SELECT bio, price_per_hour, experience_years, is_available FROM technician_profiles WHERE technician_id = $1`, uid).Scan(&bio, &price, &exp, &avail)
+		if err == nil {
+			data["bio"] = bio
+			data["description"] = bio
+			data["price_per_hour"] = price
+			data["experience_years"] = exp
+			data["is_available"] = avail
+		}
+	}
+
+	// Enrich for ISPs
+	if (u.Role == models.RoleISP || u.Role == models.RoleBoth) && h.db != nil {
+		var desc, care, subCounty, logo string
+		err := h.db.QueryRowContext(r.Context(), `SELECT description, customer_care_number, sub_county, logo_url FROM isps WHERE id = $1`, uid).Scan(&desc, &care, &subCounty, &logo)
+		if err == nil {
+			if desc != "" {
+				data["description"] = desc
+			}
+			if care != "" {
+				data["customer_care_number"] = care
+			}
+			if subCounty != "" {
+				data["sub_county"] = subCounty
+				data["town"] = subCounty
+			}
+			if logo != "" {
+				data["logo_url"] = logo
+			}
+		}
+	}
+
+	respondWithJSON(w, 200, dto.APIResponse{Success: true, Data: data})
 }
 func (h *ClientHandler) UpdateProfile(w http.ResponseWriter, r *http.Request) {
 	var req dto.UpdateProfileRequest
@@ -98,6 +173,14 @@ func (h *ClientHandler) UpdateProfile(w http.ResponseWriter, r *http.Request) {
 	if strings.TrimSpace(req.Name) != "" {
 		u.Name = strings.TrimSpace(req.Name)
 	}
+	if strings.TrimSpace(req.Username) != "" {
+		username := strings.TrimSpace(req.Username)
+		if len(username) < 3 || len(username) > 40 || strings.ContainsAny(username, " \t\n") {
+			respondWithError(w, http.StatusBadRequest, "username must be 3-40 characters without spaces")
+			return
+		}
+		u.Username = username
+	}
 	if strings.TrimSpace(req.DisplayName) != "" {
 		u.DisplayName = strings.TrimSpace(req.DisplayName)
 	}
@@ -106,6 +189,19 @@ func (h *ClientHandler) UpdateProfile(w http.ResponseWriter, r *http.Request) {
 	}
 	if strings.TrimSpace(req.AvatarURL) != "" {
 		u.AvatarURL = strings.TrimSpace(req.AvatarURL)
+	}
+	if strings.TrimSpace(req.County) != "" {
+		u.County = strings.TrimSpace(req.County)
+	}
+	town := strings.TrimSpace(req.Town)
+	if town == "" {
+		town = strings.TrimSpace(req.SubCounty)
+	}
+	if town != "" {
+		u.Town = town
+	}
+	if strings.TrimSpace(req.Phone) != "" {
+		u.Phone = strings.TrimSpace(req.Phone)
 	}
 	if req.Location != nil {
 		u.Location = &models.Coordinates{Lat: req.Location.Lat, Lng: req.Location.Lng}
@@ -117,6 +213,48 @@ func (h *ClientHandler) UpdateProfile(w http.ResponseWriter, r *http.Request) {
 		respondWithError(w, 500, "failed to update profile")
 		return
 	}
+
+	// Sync to technician profiles if technician
+	if (u.Role == models.RoleTechnician || u.Role == models.RoleBoth) && h.db != nil {
+		desc := strings.TrimSpace(req.Description)
+		if desc == "" {
+			desc = strings.TrimSpace(req.Bio)
+		}
+		if desc != "" || u.County != "" || u.Town != "" {
+			_, _ = h.db.ExecContext(r.Context(), `
+				INSERT INTO technician_profiles(technician_id, bio, is_available, county, town, updated_at)
+				VALUES($1, $2, true, $3, $4, now())
+				ON CONFLICT(technician_id) DO UPDATE SET
+					bio = CASE WHEN $2 <> '' THEN $2 ELSE technician_profiles.bio END,
+					county = CASE WHEN $3 <> '' THEN $3 ELSE technician_profiles.county END,
+					town = CASE WHEN $4 <> '' THEN $4 ELSE technician_profiles.town END,
+					updated_at = now()
+			`, u.ID, desc, u.County, u.Town)
+		}
+	}
+
+	// Sync to ISP profiles if ISP
+	if (u.Role == models.RoleISP || u.Role == models.RoleBoth) && h.db != nil {
+		care := strings.TrimSpace(req.CustomerCareNumber)
+		if care == "" {
+			care = u.Phone
+		}
+		desc := strings.TrimSpace(req.Description)
+		_, _ = h.db.ExecContext(r.Context(), `
+			INSERT INTO isps(id, name, logo_url, customer_care_number, description, county, sub_county, display_name, created_at, updated_at)
+			VALUES($1, $2, $3, $4, $5, $6, $7, $8, now(), now())
+			ON CONFLICT(id) DO UPDATE SET
+				name = CASE WHEN $2 <> '' THEN $2 ELSE isps.name END,
+				logo_url = CASE WHEN $3 <> '' THEN $3 ELSE isps.logo_url END,
+				customer_care_number = CASE WHEN $4 <> '' THEN $4 ELSE isps.customer_care_number END,
+				description = CASE WHEN $5 <> '' THEN $5 ELSE isps.description END,
+				county = CASE WHEN $6 <> '' THEN $6 ELSE isps.county END,
+				sub_county = CASE WHEN $7 <> '' THEN $7 ELSE isps.sub_county END,
+				display_name = CASE WHEN $8 <> '' THEN $8 ELSE isps.display_name END,
+				updated_at = now()
+		`, u.ID, u.Name, u.AvatarURL, care, desc, u.County, u.Town, u.DisplayName)
+	}
+
 	recordAudit(r, "user.profile_update", "UPDATE", "user", u.ID, "User updated personal profile details", true, nil)
 	respondWithJSON(w, 200, dto.APIResponse{Success: true, Data: u})
 }
@@ -655,14 +793,23 @@ func (h *ClientHandler) FillMissingProfile(w http.ResponseWriter, r *http.Reques
 		}
 	}
 
-	// 1. Update Display Name if provided
+	// 1. Update Display Name and username if provided
+	userUpdated := false
 	if strings.TrimSpace(req.DisplayName) != "" {
 		_ = h.users.SetDisplayName(uid, strings.TrimSpace(req.DisplayName))
 		u.DisplayName = strings.TrimSpace(req.DisplayName)
 	}
+	if strings.TrimSpace(req.Username) != "" {
+		username := strings.TrimSpace(req.Username)
+		if len(username) < 3 || len(username) > 40 || strings.ContainsAny(username, " \t\n") {
+			respondWithError(w, http.StatusBadRequest, "username must be 3-40 characters without spaces")
+			return
+		}
+		u.Username = username
+		userUpdated = true
+	}
 
 	// 2. Update general user profile fields
-	userUpdated := false
 	if strings.TrimSpace(req.Name) != "" {
 		u.Name = strings.TrimSpace(req.Name)
 		userUpdated = true
@@ -839,7 +986,58 @@ func (h *ClientHandler) CreateInstallation(w http.ResponseWriter, r *http.Reques
 		}
 		date = &parsed
 	}
-	job, err := h.jobs.Create(userIDFromContext(r.Context()), &models.JobRequest{RequestType: "internet", Mode: req.Mode, TargetISPID: req.TargetISPID, TechnicianID: req.TargetTechnicianID, LocationID: req.LocationID, County: req.County, Town: req.Town, Village: req.Village, ServiceType: req.ServiceType, SpeedMbps: req.SpeedMbps, Description: req.Description, PhotoURLs: req.PhotoURLs, Budget: req.Budget, PreferredDate: date})
+	customerID := userIDFromContext(r.Context())
+	requesterRole, _ := r.Context().Value("userRole").(string)
+	if requesterRole == "" {
+		requesterRole = "customer"
+	}
+	if strings.TrimSpace(req.TargetTechnicianID) != "" && req.TargetTechnicianID == customerID {
+		respondWithError(w, http.StatusBadRequest, "you cannot request installation from your own account")
+		return
+	}
+	if requesterRole == "customer" {
+		if blockedUntil, limitMessage, ok := h.installationRequestLimit(r.Context(), customerID); !ok {
+			respondWithJSON(w, http.StatusTooManyRequests, map[string]interface{}{"success": false, "message": limitMessage, "data": map[string]interface{}{"blocked_until": blockedUntil}})
+			return
+		}
+	}
+	if strings.TrimSpace(req.TargetISPID) != "" {
+		var targetRole string
+		if err := h.db.QueryRowContext(r.Context(), `SELECT role FROM users WHERE id=$1 AND deleted_at IS NULL`, req.TargetISPID).Scan(&targetRole); err != nil || targetRole != "isp" {
+			respondWithError(w, http.StatusBadRequest, "selected ISP is unavailable")
+			return
+		}
+		if req.TargetISPID == customerID {
+			respondWithError(w, http.StatusBadRequest, "you cannot request installation from your own account")
+			return
+		}
+	}
+	if (req.Latitude != nil && (*req.Latitude < -90 || *req.Latitude > 90)) ||
+		(req.Longitude != nil && (*req.Longitude < -180 || *req.Longitude > 180)) {
+		respondWithError(w, http.StatusBadRequest, "invalid coordinates")
+		return
+	}
+	job, err := h.jobs.Create(customerID, &models.JobRequest{
+		RequesterRole: requesterRole,
+		RequestType:   "internet",
+		Mode:          req.Mode,
+		TargetISPID:   req.TargetISPID,
+		TechnicianID:  req.TargetTechnicianID,
+		LocationID:    req.LocationID,
+		County:        req.County,
+		Town:          req.Town,
+		Village:       req.Village,
+		Building:      req.Building,
+		Landmark:      req.Landmark,
+		Latitude:      req.Latitude,
+		Longitude:     req.Longitude,
+		ServiceType:   req.ServiceType,
+		SpeedMbps:     req.SpeedMbps,
+		Description:   req.Description,
+		PhotoURLs:     req.PhotoURLs,
+		Budget:        req.Budget,
+		PreferredDate: date,
+	})
 	if err != nil {
 		recordAudit(r, "installation.requested", "REQUEST", "service_request", "", err.Error(), false, map[string]interface{}{"county": req.County, "service_type": req.ServiceType})
 		respondWithError(w, http.StatusBadRequest, err.Error())
@@ -849,10 +1047,38 @@ func (h *ClientHandler) CreateInstallation(w http.ResponseWriter, r *http.Reques
 	respondWithJSON(w, http.StatusCreated, dto.APIResponse{Success: true, Data: job})
 }
 
+func (h *ClientHandler) installationRequestLimit(ctx context.Context, customerID string) (string, string, bool) {
+	var blocked sql.NullTime
+	if err := h.db.QueryRowContext(ctx, `SELECT installation_request_blocked_until FROM users WHERE id=$1`, customerID).Scan(&blocked); err == nil && blocked.Valid && blocked.Time.After(time.Now().UTC()) {
+		return blocked.Time.UTC().Format(time.RFC3339), "Installation requests are temporarily paused because of repeated cancellations.", false
+	}
+	var active, today, deletedToday int
+	_ = h.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM service_requests WHERE customer_id=$1 AND request_type='internet' AND deleted_at IS NULL AND status IN ('open','viewed','quoted','accepted','assigned','scheduled','in_progress')`, customerID).Scan(&active)
+	_ = h.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM service_requests WHERE customer_id=$1 AND request_type='internet' AND created_at >= date_trunc('day',now())`, customerID).Scan(&today)
+	_ = h.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM service_requests WHERE customer_id=$1 AND request_type='internet' AND deleted_at >= date_trunc('day',now())`, customerID).Scan(&deletedToday)
+	if deletedToday >= 5 {
+		until := time.Now().UTC().Add(24 * time.Hour)
+		_, _ = h.db.ExecContext(ctx, `UPDATE users SET installation_request_blocked_until=$2 WHERE id=$1`, customerID, until)
+		return until.Format(time.RFC3339), "Installation requests are paused for 24 hours after five deletions today.", false
+	}
+	if active >= 7 {
+		return "", "You already have seven pending installation requests. Cancel or delete one before requesting another.", false
+	}
+	if today >= 7 {
+		return "", "You have reached the seven installation requests allowed today. Try again tomorrow.", false
+	}
+	return "", "", true
+}
+
 func (h *ClientHandler) CreateJob(w http.ResponseWriter, r *http.Request) {
 	var req dto.JobRequestRequest
 	if decodeJSON(w, r, &req) != nil {
 		respondWithError(w, 400, "invalid request payload")
+		return
+	}
+	actorID := userIDFromContext(r.Context())
+	if strings.TrimSpace(req.TargetISPID) == actorID || strings.TrimSpace(req.TargetTechnicianID) == actorID {
+		respondWithError(w, http.StatusBadRequest, "you cannot request work from your own account")
 		return
 	}
 	var date *time.Time
@@ -868,7 +1094,16 @@ func (h *ClientHandler) CreateJob(w http.ResponseWriter, r *http.Request) {
 	if requestType == "" {
 		requestType = "technician_service"
 	}
-	job, err := h.jobs.Create(userIDFromContext(r.Context()), &models.JobRequest{RequestType: requestType, Mode: req.Mode, TargetISPID: req.TargetISPID, TechnicianID: req.TargetTechnicianID, LocationID: req.LocationID, County: req.County, Town: req.Town, Village: req.Village, ServiceType: req.ServiceType, SpeedMbps: req.SpeedMbps, Description: req.Description, PhotoURLs: req.PhotoURLs, Budget: req.Budget, PreferredDate: date})
+	requesterRole, _ := r.Context().Value("userRole").(string)
+	if requesterRole == "" {
+		requesterRole = "customer"
+	}
+	if (req.Latitude != nil && (*req.Latitude < -90 || *req.Latitude > 90)) ||
+		(req.Longitude != nil && (*req.Longitude < -180 || *req.Longitude > 180)) {
+		respondWithError(w, 400, "invalid coordinates")
+		return
+	}
+	job, err := h.jobs.Create(actorID, &models.JobRequest{RequesterRole: requesterRole, RequestType: requestType, Mode: req.Mode, TargetISPID: req.TargetISPID, TechnicianID: req.TargetTechnicianID, LocationID: req.LocationID, County: req.County, Town: req.Town, Village: req.Village, Building: req.Building, Landmark: req.Landmark, Latitude: req.Latitude, Longitude: req.Longitude, ServiceType: req.ServiceType, SpeedMbps: req.SpeedMbps, Description: req.Description, PhotoURLs: req.PhotoURLs, Budget: req.Budget, PreferredDate: date})
 	if err != nil {
 		recordAudit(r, "customer_request.created", "CREATE", "service_request", "", err.Error(), false, map[string]interface{}{"request_type": requestType})
 		respondWithError(w, 400, err.Error())
@@ -893,6 +1128,37 @@ func (h *ClientHandler) GetJobApplications(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	respondWithJSON(w, 200, dto.APIResponse{Success: true, Data: apps})
+}
+
+// GetParticipantJob returns a single job to any authenticated participant.
+func (h *ClientHandler) GetParticipantJob(w http.ResponseWriter, r *http.Request) {
+	id := pathParam(r.URL.Path, "/api/v1/jobs/")
+	if id == "" {
+		respondWithError(w, http.StatusBadRequest, "job id is required")
+		return
+	}
+	job, err := h.jobs.GetForParticipant(id, userIDFromContext(r.Context()))
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			respondWithError(w, http.StatusNotFound, "job not found")
+			return
+		}
+		respondWithError(w, http.StatusInternalServerError, "failed to load job")
+		return
+	}
+	// Contact numbers are released by the server according to the job state:
+	// providers see a masked requester number until they accept the work, and
+	// the requester sees the installer number when work starts.
+	contact := buildJobContact(r.Context(), h.db, job, userIDFromContext(r.Context()))
+	data := contact.asMap()
+	data["job"] = job
+	data["offer"] = job.Budget
+	if h.db != nil {
+		var appCount int
+		_ = h.db.QueryRowContext(r.Context(), `SELECT count(*) FROM service_request_applications WHERE request_id = $1`, job.ID).Scan(&appCount)
+		data["applications_count"] = appCount
+	}
+	respondWithJSON(w, http.StatusOK, dto.APIResponse{Success: true, Data: data})
 }
 func (h *ClientHandler) AssignJob(w http.ResponseWriter, r *http.Request) {
 	id := pathParam(r.URL.Path, "/api/v1/my/jobs/")

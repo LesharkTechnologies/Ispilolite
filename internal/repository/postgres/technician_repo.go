@@ -51,6 +51,7 @@ func (r *technicianRepo) UpsertProfile(p *models.TechnicianProfile) error {
 	if _, err = tx.Exec(`UPDATE technicians SET is_available=$1,county=$2,updated_at=now() WHERE id=$3 OR user_id=$3`, p.IsAvailable, p.County, p.TechnicianID); err != nil {
 		return err
 	}
+	_, _ = tx.Exec(`UPDATE users SET county = CASE WHEN $1 <> '' THEN $1 ELSE county END, town = CASE WHEN $2 <> '' THEN $2 ELSE town END, updated_at = now() WHERE id = $3`, p.County, p.Town, p.TechnicianID)
 	return tx.Commit()
 }
 func (r *technicianRepo) GetProfile(id string) (*models.TechnicianProfile, error) {

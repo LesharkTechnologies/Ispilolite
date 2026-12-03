@@ -201,17 +201,27 @@ func nullableCoordinate(location *models.Coordinates, latitude bool) interface{}
 var ErrRoleChangeCooldown = errors.New("account type can only be changed once every 24 hours")
 
 func (r *userRepo) GetUserByUsername(username string) (*models.User, error) {
-	query := `SELECT id, phone, username, name, email, role, password_hash, is_verified, rating, total_ratings, joined, created_at, updated_at, COALESCE(isp_id::text,''), latitude, longitude, town, county, COALESCE(referral_code,''),credit_balance,locale,status,COALESCE(avatar_url,''),COALESCE(identity_status,'unverified'),COALESCE(verified_name,''),COALESCE(display_name,''),role_changed_at,COALESCE(secondary_role,'') FROM users WHERE lower(username) = lower($1)`
+	query := `SELECT id, COALESCE(phone,''), COALESCE(username,''), COALESCE(name,''), COALESCE(email,''), COALESCE(role,'customer'), COALESCE(password_hash,''), COALESCE(is_verified,false), COALESCE(rating,0), COALESCE(total_ratings,0), joined, created_at, updated_at, COALESCE(isp_id::text,''), latitude, longitude, COALESCE(town,''), COALESCE(county,''), COALESCE(referral_code,''), COALESCE(credit_balance,0), COALESCE(locale,'en'), COALESCE(status,'active'), COALESCE(avatar_url,''), COALESCE(identity_status,'unverified'), COALESCE(verified_name,''), COALESCE(display_name,''), role_changed_at, COALESCE(secondary_role,'') FROM users WHERE lower(username) = lower($1)`
 	return r.scanUser(r.dbReader.QueryRow(query, username))
 }
 
 func (r *userRepo) GetUserByPhone(phone string) (*models.User, error) {
+	phone = strings.TrimSpace(phone)
+	variants := []string{phone}
+	clean := strings.TrimPrefix(phone, "+")
+	if strings.HasPrefix(clean, "254") && len(clean) == 12 {
+		variants = append(variants, "+"+clean, "0"+clean[3:], clean)
+	} else if strings.HasPrefix(clean, "0") && len(clean) == 10 {
+		variants = append(variants, "+254"+clean[1:], "254"+clean[1:], clean)
+	}
 	query := `
-		SELECT id, phone, username, name, email, role, password_hash, is_verified, rating, total_ratings, joined, created_at, updated_at, COALESCE(isp_id::text,''), latitude, longitude, town, county, COALESCE(referral_code,''),credit_balance,locale,status,COALESCE(avatar_url,''),COALESCE(identity_status,'unverified'),COALESCE(verified_name,''),COALESCE(display_name,''),role_changed_at,COALESCE(secondary_role,'')
+		SELECT id, COALESCE(phone,''), COALESCE(username,''), COALESCE(name,''), COALESCE(email,''), COALESCE(role,'customer'), COALESCE(password_hash,''), COALESCE(is_verified,false), COALESCE(rating,0), COALESCE(total_ratings,0), joined, created_at, updated_at, COALESCE(isp_id::text,''), latitude, longitude, COALESCE(town,''), COALESCE(county,''), COALESCE(referral_code,''), COALESCE(credit_balance,0), COALESCE(locale,'en'), COALESCE(status,'active'), COALESCE(avatar_url,''), COALESCE(identity_status,'unverified'), COALESCE(verified_name,''), COALESCE(display_name,''), role_changed_at, COALESCE(secondary_role,'')
 		FROM users
-		WHERE phone = $1
+		WHERE phone = ANY($1)
+		ORDER BY created_at DESC
+		LIMIT 1
 	`
-	return r.scanUser(r.dbReader.QueryRow(query, phone))
+	return r.scanUser(r.dbReader.QueryRow(query, pq.Array(variants)))
 }
 
 func (r *userRepo) scanUser(row *sql.Row) (*models.User, error) {
@@ -265,7 +275,7 @@ func (r *userRepo) scanUser(row *sql.Row) (*models.User, error) {
 
 func (r *userRepo) GetUserByID(userID string) (*models.User, error) {
 	query := `
-		SELECT id, phone, username, name, email, role, password_hash, is_verified, rating, total_ratings, joined, created_at, updated_at, COALESCE(isp_id::text,''), latitude, longitude, town, county, COALESCE(referral_code,''),credit_balance,locale,status,COALESCE(avatar_url,''),COALESCE(identity_status,'unverified'),COALESCE(verified_name,''),COALESCE(display_name,''),role_changed_at,COALESCE(secondary_role,'')
+		SELECT id, COALESCE(phone,''), COALESCE(username,''), COALESCE(name,''), COALESCE(email,''), COALESCE(role,'customer'), COALESCE(password_hash,''), COALESCE(is_verified,false), COALESCE(rating,0), COALESCE(total_ratings,0), joined, created_at, updated_at, COALESCE(isp_id::text,''), latitude, longitude, COALESCE(town,''), COALESCE(county,''), COALESCE(referral_code,''), COALESCE(credit_balance,0), COALESCE(locale,'en'), COALESCE(status,'active'), COALESCE(avatar_url,''), COALESCE(identity_status,'unverified'), COALESCE(verified_name,''), COALESCE(display_name,''), role_changed_at, COALESCE(secondary_role,'')
 		FROM users
 		WHERE id = $1
 	`
@@ -360,10 +370,12 @@ func (r *userRepo) UpdateUser(user *models.User) error {
 		return err
 	}
 	defer tx.Rollback()
-	query := `UPDATE users SET name=$1,email=$2,is_verified=$3,updated_at=$4,
-		isp_id=NULLIF($5,'')::uuid,latitude=$6,longitude=$7,town=$8,county=$9,locale=$10,avatar_url=CASE WHEN $11='' THEN avatar_url ELSE $11 END,
-		display_name=CASE WHEN $12='' THEN display_name ELSE $12 END
-		WHERE id=$13`
+	query := `UPDATE users SET name=$1,email=$2,username=CASE WHEN $3='' THEN username ELSE $3 END,is_verified=$4,updated_at=$5,
+		phone_verified_at=CASE WHEN $4 THEN COALESCE(phone_verified_at,now()) ELSE phone_verified_at END,
+		isp_id=NULLIF($6,'')::uuid,latitude=$7,longitude=$8,town=$9,county=$10,locale=$11,avatar_url=CASE WHEN $12='' THEN avatar_url ELSE $12 END,
+		display_name=CASE WHEN $13='' THEN display_name ELSE $13 END,
+		password_hash=CASE WHEN $14='' THEN password_hash ELSE $14 END
+		WHERE id=$15`
 	var lat, lng sql.NullFloat64
 	if user.Location != nil {
 		lat.Float64 = user.Location.Lat
@@ -375,6 +387,7 @@ func (r *userRepo) UpdateUser(user *models.User) error {
 		query,
 		user.Name,
 		user.Email,
+		user.Username,
 		user.IsVerified,
 		user.UpdatedAt,
 		user.ISP_ID,
@@ -385,6 +398,7 @@ func (r *userRepo) UpdateUser(user *models.User) error {
 		user.Locale,
 		user.AvatarURL,
 		user.DisplayName,
+		user.PasswordHash,
 		user.ID,
 	)
 	if err != nil {
@@ -445,7 +459,7 @@ func (r *userRepo) ChangeAccountType(userID, targetRole string, bypassCooldown b
 	var totalRatings int
 	var lat, lon sql.NullFloat64
 
-	err = tx.QueryRow(`SELECT role, role_changed_at, name, phone, county, town, COALESCE(avatar_url,''), rating, total_ratings, latitude, longitude
+	err = tx.QueryRow(`SELECT COALESCE(role,'customer'), role_changed_at, COALESCE(name,''), COALESCE(phone,''), COALESCE(county,''), COALESCE(town,''), COALESCE(avatar_url,''), COALESCE(rating,0), COALESCE(total_ratings,0), latitude, longitude
 		FROM users WHERE id = $1 FOR UPDATE`, userID).Scan(
 		&currentRole, &roleChangedAt, &name, &phone, &county, &town, &avatarURL, &rating, &totalRatings, &lat, &lon,
 	)
@@ -567,12 +581,13 @@ func (r *userRepo) SetISPTechnicianStatus(ispID, technicianID, status string) er
 		return err
 	}
 
-	if status == "suspended" || status == "inactive" {
+	switch status {
+	case "suspended", "inactive":
 		_, _ = tx.Exec(`UPDATE technicians SET is_available = false, updated_at = now() WHERE id = $1 OR user_id = $1`, technicianID)
 		_, _ = tx.Exec(`UPDATE technician_profiles SET is_available = false, updated_at = now() WHERE technician_id = $1`, technicianID)
 		_, _ = tx.Exec(`UPDATE auth_sessions SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL`, technicianID)
 		_, _ = tx.Exec(`UPDATE isp_technicians SET status = 'suspended', ended_at = now() WHERE technician_id = $1 AND isp_id = $2`, technicianID, ispID)
-	} else if status == "active" {
+	case "active":
 		_, _ = tx.Exec(`UPDATE technicians SET is_available = true, updated_at = now() WHERE id = $1 OR user_id = $1`, technicianID)
 		_, _ = tx.Exec(`UPDATE technician_profiles SET is_available = true, updated_at = now() WHERE technician_id = $1`, technicianID)
 	}
@@ -582,7 +597,7 @@ func (r *userRepo) SetISPTechnicianStatus(ispID, technicianID, status string) er
 
 func (r *userRepo) GetUsersByStatus(status string) ([]*models.User, error) {
 	query := `
-		SELECT id, phone, username, name, email, role, password_hash, is_verified, rating, total_ratings, joined, created_at, updated_at, COALESCE(isp_id::text,''), latitude, longitude, town, county
+		SELECT id, COALESCE(phone,''), COALESCE(username,''), COALESCE(name,''), COALESCE(email,''), COALESCE(role,'customer'), COALESCE(password_hash,''), COALESCE(is_verified,false), COALESCE(rating,0), COALESCE(total_ratings,0), joined, created_at, updated_at, COALESCE(isp_id::text,''), latitude, longitude, COALESCE(town,''), COALESCE(county,'')
 		FROM users
 		WHERE status = $1
 	`
@@ -625,12 +640,12 @@ func (r *userRepo) GetUsersByStatus(status string) ([]*models.User, error) {
 		users = append(users, user)
 	}
 
-	return users, nil
+	return users, rows.Err()
 }
 
 func (r *userRepo) GetTechniciansByISPID(ispID string) ([]*models.User, error) {
 	query := `
-		SELECT id, phone, username, name, email, role, password_hash, is_verified, rating, total_ratings, joined, created_at, updated_at, COALESCE(isp_id::text,''), latitude, longitude, town, county
+		SELECT id, COALESCE(phone,''), COALESCE(username,''), COALESCE(name,''), COALESCE(email,''), COALESCE(role,'customer'), COALESCE(password_hash,''), COALESCE(is_verified,false), COALESCE(rating,0), COALESCE(total_ratings,0), joined, created_at, updated_at, COALESCE(isp_id::text,''), latitude, longitude, COALESCE(town,''), COALESCE(county,'')
 		FROM users
 		WHERE isp_id = $1 AND role = 'technician'
 	`
@@ -674,7 +689,7 @@ func (r *userRepo) GetTechniciansByISPID(ispID string) ([]*models.User, error) {
 		users = append(users, user)
 	}
 
-	return users, nil
+	return users, rows.Err()
 }
 
 func (r *userRepo) RequestDeleteUser(userID string, status string) error {

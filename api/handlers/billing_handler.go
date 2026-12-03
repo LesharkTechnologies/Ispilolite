@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -46,18 +47,26 @@ func (h *BillingHandler) Get(w http.ResponseWriter, r *http.Request) {
 
 func (h *BillingHandler) Create(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Name            string `json:"name"`
-		LogoURL         string `json:"logo_url"`
-		Description     string `json:"description"`
-		OwnerCompany    string `json:"owner_company"`
-		OwnerPhone      string `json:"owner_phone"`
-		SupportPhone    string `json:"support_phone"`
-		SupportWhatsApp string `json:"support_whatsapp"`
-		SupportEmail    string `json:"support_email"`
-		SupportHours    string `json:"support_hours"`
-		WebsiteURL      string `json:"website_url"`
-		LoginURL        string `json:"login_url"`
-		ReferralURL     string `json:"referral_url"`
+		Name               string   `json:"name"`
+		LogoURL            string   `json:"logo_url"`
+		Description        string   `json:"description"`
+		OwnerCompany       string   `json:"owner_company"`
+		OwnerPhone         string   `json:"owner_phone"`
+		SupportPhone       string   `json:"support_phone"`
+		SupportWhatsApp    string   `json:"support_whatsapp"`
+		SupportEmail       string   `json:"support_email"`
+		SupportHours       string   `json:"support_hours"`
+		WebsiteURL         string   `json:"website_url"`
+		LoginURL           string   `json:"login_url"`
+		ReferralURL        string   `json:"referral_url"`
+		ProviderID         string   `json:"provider_id"`
+		ProviderName       string   `json:"provider_name"`
+		DocumentationURL   string   `json:"documentation_url"`
+		PricingURL         string   `json:"pricing_url"`
+		SupportedFeatures  []string `json:"supported_features"`
+		SupportedPlatforms []string `json:"supported_platforms"`
+		ScreenshotURLs     []string `json:"screenshot_urls"`
+		Relationship       string   `json:"relationship"`
 	}
 	if decodeJSON(w, r, &req) != nil || strings.TrimSpace(req.Name) == "" {
 		respondWithError(w, http.StatusBadRequest, "name is required")
@@ -65,7 +74,7 @@ func (h *BillingHandler) Create(w http.ResponseWriter, r *http.Request) {
 	}
 	slug := strings.ToLower(strings.TrimSpace(req.Name))
 	slug = strings.ReplaceAll(slug, " ", "-")
-	item := &models.BillingSystem{Name: strings.TrimSpace(req.Name), Slug: slug, LogoURL: strings.TrimSpace(req.LogoURL), Description: strings.TrimSpace(req.Description), OwnerCompany: strings.TrimSpace(req.OwnerCompany), OwnerPhone: strings.TrimSpace(req.OwnerPhone), SupportPhone: strings.TrimSpace(req.SupportPhone), SupportWhatsApp: strings.TrimSpace(req.SupportWhatsApp), SupportEmail: strings.TrimSpace(req.SupportEmail), SupportHours: strings.TrimSpace(req.SupportHours), WebsiteURL: strings.TrimSpace(req.WebsiteURL), LoginURL: strings.TrimSpace(req.LoginURL), ReferralURL: strings.TrimSpace(req.ReferralURL)}
+	item := &models.BillingSystem{Name: strings.TrimSpace(req.Name), Slug: slug, LogoURL: strings.TrimSpace(req.LogoURL), Description: strings.TrimSpace(req.Description), OwnerCompany: strings.TrimSpace(req.OwnerCompany), OwnerPhone: strings.TrimSpace(req.OwnerPhone), SupportPhone: strings.TrimSpace(req.SupportPhone), SupportWhatsApp: strings.TrimSpace(req.SupportWhatsApp), SupportEmail: strings.TrimSpace(req.SupportEmail), SupportHours: strings.TrimSpace(req.SupportHours), WebsiteURL: strings.TrimSpace(req.WebsiteURL), LoginURL: strings.TrimSpace(req.LoginURL), ReferralURL: strings.TrimSpace(req.ReferralURL), ProviderID: strings.TrimSpace(req.ProviderID), ProviderName: strings.TrimSpace(req.ProviderName), DocumentationURL: strings.TrimSpace(req.DocumentationURL), PricingURL: strings.TrimSpace(req.PricingURL), SupportedFeatures: req.SupportedFeatures, SupportedPlatforms: req.SupportedPlatforms, ScreenshotURLs: req.ScreenshotURLs}
 	if item.LogoURL != "" {
 		urls, err := validation.MediaURLs([]string{item.LogoURL}, 1)
 		if err != nil {
@@ -74,11 +83,21 @@ func (h *BillingHandler) Create(w http.ResponseWriter, r *http.Request) {
 		}
 		item.LogoURL = urls[0]
 	}
-	if err := h.repo.Create(r.Context(), item, userIDFromContext(r.Context())); err != nil {
+	urls, err := validation.MediaURLs(item.ScreenshotURLs, 8)
+	if err != nil {
+		respondWithErrorRaw(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	item.ScreenshotURLs = urls
+	if err := h.repo.Create(r.Context(), item, userIDFromContext(r.Context()), req.Relationship == "owner" || req.Relationship == "representative"); err != nil {
+		if errors.Is(err, postgres.ErrBillingConflict) {
+			respondWithError(w, http.StatusConflict, "a billing system with that name already exists; use the existing listing or add a distinct product")
+			return
+		}
 		respondWithError(w, http.StatusBadRequest, "failed to create billing system")
 		return
 	}
-	respondWithJSON(w, http.StatusCreated, dto.APIResponse{Success: true, Data: item})
+	respondWithJSON(w, http.StatusCreated, dto.APIResponse{Success: true, Message: "Listing created without ownership or edit rights.", Data: item})
 }
 
 func (h *BillingHandler) Update(w http.ResponseWriter, r *http.Request) {
@@ -97,7 +116,13 @@ func (h *BillingHandler) Update(w http.ResponseWriter, r *http.Request) {
 		}
 		req.LogoURL = urls[0]
 	}
-	if err := h.repo.Update(r.Context(), &req, userIDFromContext(r.Context())); err != nil {
+	urls, err := validation.MediaURLs(req.ScreenshotURLs, 8)
+	if err != nil {
+		respondWithErrorRaw(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	req.ScreenshotURLs = urls
+	if err := h.repo.UpdateAuthorized(r.Context(), &req, userIDFromContext(r.Context()), userRoleFromContext(r.Context())); err != nil {
 		respondWithError(w, http.StatusForbidden, "update not allowed")
 		return
 	}
@@ -160,6 +185,12 @@ func (h *BillingHandler) CreateReview(w http.ResponseWriter, r *http.Request) {
 	}
 	req.BillingSystemID = id
 	req.ReviewerID = userIDFromContext(r.Context())
+	urls, err := validation.MediaURLs(req.PhotoURLs, 5)
+	if err != nil {
+		respondWithErrorRaw(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	req.PhotoURLs = urls
 	if err := h.repo.CreateReview(r.Context(), &req); err != nil {
 		respondWithError(w, http.StatusBadRequest, err.Error())
 		return

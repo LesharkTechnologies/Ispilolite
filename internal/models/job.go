@@ -31,6 +31,10 @@ type JobRequest struct {
 	County               string            `json:"county" db:"county"`
 	Town                 string            `json:"town" db:"town"`
 	Village              string            `json:"village" db:"village"`
+	Building             string            `json:"building,omitempty" db:"building"`
+	Landmark             string            `json:"landmark,omitempty" db:"landmark"`
+	Latitude             *float64          `json:"latitude,omitempty" db:"latitude"`
+	Longitude            *float64          `json:"longitude,omitempty" db:"longitude"`
 	ServiceType          string            `json:"service_type" db:"service_type"`
 	SpeedMbps            int               `json:"speed_mbps,omitempty" db:"speed_mbps"`
 	Description          string            `json:"description" db:"description"`

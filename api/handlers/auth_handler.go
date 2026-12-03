@@ -174,6 +174,10 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 			respondWithError(w, http.StatusForbidden, "verify your phone number before logging in")
 			return
 		}
+		if errors.Is(err, authsvc.ErrNoPasswordSet) {
+			respondWithError(w, http.StatusUnauthorized, "no password set for this account. Please use 'Forgot password' to set a new password")
+			return
+		}
 		respondWithError(w, http.StatusUnauthorized, "invalid credentials")
 		return
 	}
@@ -286,6 +290,26 @@ func (h *AuthHandler) ResetPassword(w http.ResponseWriter, r *http.Request) {
 
 	recordAuditWithActor(r, user.ID, user.Role, "user.reset_password", "PASSWORD_RESET", "user", user.ID, "password successfully reset", true, nil)
 	h.respondWithTokens(w, user)
+}
+
+func (h *AuthHandler) ChangePassword(w http.ResponseWriter, r *http.Request) {
+	var req dto.ChangePasswordRequest
+	if err := decodeJSON(w, r, &req); err != nil || len(strings.TrimSpace(req.NewPassword)) < 8 || strings.TrimSpace(req.CurrentPassword) == "" {
+		respondWithError(w, http.StatusBadRequest, "current password and a new password of at least 8 characters are required")
+		return
+	}
+	userID := userIDFromContext(r.Context())
+	if err := h.authService.ChangePassword(userID, req.CurrentPassword, req.NewPassword); err != nil {
+		recordAudit(r, "user.change_password", "PASSWORD_CHANGE", "user", userID, "password change failed", false, nil)
+		if errors.Is(err, authsvc.ErrInvalidPassword) {
+			respondWithError(w, http.StatusUnauthorized, "current password is incorrect")
+			return
+		}
+		respondWithError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	recordAudit(r, "user.change_password", "PASSWORD_CHANGE", "user", userID, "password changed successfully", true, nil)
+	respondWithJSON(w, http.StatusOK, dto.APIResponse{Success: true, Message: "password changed successfully"})
 }
 
 func (h *AuthHandler) respondWithTokens(w http.ResponseWriter, user *models.User) {

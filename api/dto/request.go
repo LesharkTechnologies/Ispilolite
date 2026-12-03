@@ -29,6 +29,7 @@ type LoginRequest struct {
 
 type ISPProfileRequest struct {
 	Name               string   `json:"name"`
+	Username           string   `json:"username,omitempty"`
 	DisplayName        string   `json:"display_name,omitempty"`
 	Description        string   `json:"description"`
 	LogoURL            string   `json:"logo_url"`
@@ -90,17 +91,30 @@ type ResetPasswordRequest struct {
 	NewPassword string `json:"new_password" binding:"required,min=8"`
 }
 
+type ChangePasswordRequest struct {
+	CurrentPassword string `json:"current_password"`
+	NewPassword     string `json:"new_password"`
+}
+
 type RefreshTokenRequest struct {
 	RefreshToken string `json:"refresh_token" binding:"required"`
 }
 
 type UpdateProfileRequest struct {
-	Name        string       `json:"name,omitempty"`
-	DisplayName string       `json:"display_name,omitempty"`
-	Email       string       `json:"email,omitempty"`
-	AvatarURL   string       `json:"avatar_url,omitempty"`
-	Location    *LocationDTO `json:"location,omitempty"`
-	Locale      string       `json:"locale,omitempty"`
+	Name               string       `json:"name,omitempty"`
+	Username           string       `json:"username,omitempty"`
+	DisplayName        string       `json:"display_name,omitempty"`
+	Email              string       `json:"email,omitempty"`
+	AvatarURL          string       `json:"avatar_url,omitempty"`
+	Location           *LocationDTO `json:"location,omitempty"`
+	Locale             string       `json:"locale,omitempty"`
+	County             string       `json:"county,omitempty"`
+	Town               string       `json:"town,omitempty"`
+	SubCounty          string       `json:"sub_county,omitempty"`
+	Phone              string       `json:"phone,omitempty"`
+	CustomerCareNumber string       `json:"customer_care_number,omitempty"`
+	Description        string       `json:"description,omitempty"`
+	Bio                string       `json:"bio,omitempty"`
 }
 
 type UpdateDisplayNameRequest struct {
@@ -139,6 +153,7 @@ type UpdateTechnicianStatusRequest struct {
 type FillMissingProfileRequest struct {
 	DisplayName string       `json:"display_name,omitempty"`
 	Name        string       `json:"name,omitempty"`
+	Username    string       `json:"username,omitempty"`
 	Email       string       `json:"email,omitempty"`
 	AvatarURL   string       `json:"avatar_url,omitempty"`
 	County      string       `json:"county,omitempty"`
@@ -217,6 +232,10 @@ type JobRequestRequest struct {
 	County             string   `json:"county"`
 	Town               string   `json:"town"`
 	Village            string   `json:"village"`
+	Building           string   `json:"building,omitempty"`
+	Landmark           string   `json:"landmark,omitempty"`
+	Latitude           *float64 `json:"latitude,omitempty"`
+	Longitude          *float64 `json:"longitude,omitempty"`
 	ServiceType        string   `json:"service_type"`
 	SpeedMbps          int      `json:"speed_mbps,omitempty"`
 	Description        string   `json:"description"`
@@ -245,20 +264,41 @@ type JobLifecycleRequest struct {
 }
 
 type FinalizeQuotationRequest struct {
-	CustomerID      string                 `json:"customer_id"`
-	RequestID       string                 `json:"request_id,omitempty"`
-	CompanyAddress  string                 `json:"company_address,omitempty"`
-	CompanyLogoURL  string                 `json:"company_logo_url,omitempty"`
-	Currency        string                 `json:"currency,omitempty"`
-	Items           []QuotationItemRequest `json:"items"`
-	TransportAmount float64                `json:"transport_amount,omitempty"`
-	TaxRateID       string                 `json:"tax_rate_id,omitempty"`
-	TaxMode         string                 `json:"tax_mode,omitempty"`
-	PaymentMethod   string                 `json:"payment_method,omitempty"`
-	PaymentDetails  map[string]string      `json:"payment_details,omitempty"`
-	Terms           []string               `json:"terms,omitempty"`
-	Notes           string                 `json:"notes,omitempty"`
-	ExpiresAt       string                 `json:"expires_at,omitempty"`
+	CustomerID      string                    `json:"customer_id"`
+	RequestID       string                    `json:"request_id,omitempty"`
+	CompanyAddress  string                    `json:"company_address,omitempty"`
+	CompanyLogoURL  string                    `json:"company_logo_url,omitempty"`
+	Currency        string                    `json:"currency,omitempty"`
+	Items           []QuotationItemRequest    `json:"items"`
+	TransportAmount float64                   `json:"transport_amount,omitempty"`
+	TaxRateID       string                    `json:"tax_rate_id,omitempty"`
+	TaxMode         string                    `json:"tax_mode,omitempty"`
+	PaymentMethod   string                    `json:"payment_method,omitempty"`
+	PaymentDetails  map[string]string         `json:"payment_details,omitempty"`
+	Terms           []string                  `json:"terms,omitempty"`
+	Notes           string                    `json:"notes,omitempty"`
+	ExpiresAt       string                    `json:"expires_at,omitempty"`
+	Topology        *QuotationTopologyRequest `json:"topology,omitempty"`
+}
+
+type QuotationTopologyRequest struct {
+	Title string                         `json:"title,omitempty"`
+	Nodes []QuotationTopologyNodeRequest `json:"nodes,omitempty"`
+	Links []QuotationTopologyLinkRequest `json:"links,omitempty"`
+}
+
+type QuotationTopologyNodeRequest struct {
+	ID    string  `json:"id"`
+	Type  string  `json:"type"`
+	Label string  `json:"label"`
+	X     float64 `json:"x"`
+	Y     float64 `json:"y"`
+}
+
+type QuotationTopologyLinkRequest struct {
+	From string `json:"from"`
+	To   string `json:"to"`
+	Type string `json:"type"`
 }
 type QuotationItemRequest struct {
 	Item          string  `json:"item"`

@@ -67,7 +67,67 @@ func (h *TechnicianHandler) GetProfile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	respondWithJSON(w, http.StatusOK, dto.APIResponse{Success: true, Data: user})
+	coverage := []string{}
+	if user.County != "" {
+		coverage = append(coverage, user.County)
+	}
+
+	data := map[string]any{
+		"id":                   user.ID,
+		"user_id":              user.ID,
+		"name":                 user.Name,
+		"username":             user.Username,
+		"display_name":         user.EffectiveDisplayName(),
+		"phone":                user.Phone,
+		"customer_care_number": user.Phone,
+		"email":                user.Email,
+		"role":                 user.Role,
+		"avatar_url":           user.AvatarURL,
+		"county":               user.County,
+		"town":                 user.Town,
+		"sub_county":           user.Town,
+		"is_verified":          user.IsVerified,
+		"rating":               user.Rating,
+		"total_ratings":        user.TotalRatings,
+		"review_count":         user.TotalRatings,
+		"credit_balance":       user.CreditBalance,
+		"status":               user.Status,
+		"locale":               user.Locale,
+		"identity_status":      user.IdentityStatus,
+		"verified_name":        user.VerifiedName,
+		"coverage_areas":       coverage,
+		"working_counties":     coverage,
+		"bio":                  "",
+		"description":          "",
+	}
+
+	if h.portfolioService != nil {
+		if p, err := h.portfolioService.GetProfile(technicianID); err == nil && p != nil {
+			if p.Bio != "" {
+				data["bio"] = p.Bio
+				data["description"] = p.Bio
+			}
+			if p.PricePerHour > 0 {
+				data["price_per_hour"] = p.PricePerHour
+			}
+			if p.ExperienceYears > 0 {
+				data["experience_years"] = p.ExperienceYears
+			}
+			data["is_available"] = p.IsAvailable
+			if p.County != "" && user.County == "" {
+				data["county"] = p.County
+			}
+			if p.Town != "" && user.Town == "" {
+				data["town"] = p.Town
+				data["sub_county"] = p.Town
+			}
+		}
+		if skills, err := h.portfolioService.GetSkills(technicianID); err == nil && len(skills) > 0 {
+			data["skills"] = skills
+		}
+	}
+
+	respondWithJSON(w, http.StatusOK, dto.APIResponse{Success: true, Data: data})
 }
 
 // GetJobs returns a list of the technician's jobs.
@@ -253,6 +313,10 @@ func (h *TechnicianHandler) UpdateJobStatus(w http.ResponseWriter, r *http.Reque
 
 func (h *TechnicianHandler) CreateJobRequest(w http.ResponseWriter, r *http.Request) {
 	technicianID := pathParam(r.URL.Path, "/api/v1/technicians/")
+	if technicianID == userIDFromContext(r.Context()) {
+		respondWithError(w, http.StatusBadRequest, "you cannot request work from your own account")
+		return
+	}
 	var request dto.JobRequestRequest
 	if technicianID == "" || decodeJSON(w, r, &request) != nil || request.Budget < 0 {
 		respondWithError(w, http.StatusBadRequest, "invalid request payload")
@@ -267,7 +331,8 @@ func (h *TechnicianHandler) CreateJobRequest(w http.ResponseWriter, r *http.Requ
 		}
 		preferredDate = &parsed
 	}
-	job, err := h.jobRequestService.Create(userIDFromContext(r.Context()), &models.JobRequest{RequestType: "technician_service", Mode: "direct", TechnicianID: technicianID, ServiceType: request.ServiceType, Description: request.Description, PhotoURLs: request.PhotoURLs, Town: request.Town, County: request.County, Budget: request.Budget, PreferredDate: preferredDate})
+	requesterRole, _ := r.Context().Value("userRole").(string)
+	job, err := h.jobRequestService.Create(userIDFromContext(r.Context()), &models.JobRequest{RequesterRole: requesterRole, RequestType: "technician_service", Mode: "direct", TechnicianID: technicianID, ServiceType: request.ServiceType, Description: request.Description, PhotoURLs: request.PhotoURLs, Town: request.Town, County: request.County, Budget: request.Budget, PreferredDate: preferredDate})
 	if err != nil {
 		h.respondJobRequestError(w, err)
 		return

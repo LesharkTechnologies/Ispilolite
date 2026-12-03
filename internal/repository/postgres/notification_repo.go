@@ -52,8 +52,9 @@ func (r *notificationRepository) CreateNotification(notification *models.Notific
 					tokens = append(tokens, token)
 				}
 			}
+			tokenErr := rows.Err()
 			_ = rows.Close()
-			if len(tokens) > 0 {
+			if tokenErr == nil && len(tokens) > 0 {
 				queue.PublishBestEffort(queue.NotificationExchange, queue.NotificationPushQueue, queue.Event{Type: "notification.push", AggregateID: notification.ID, RecipientID: notification.UserID, Data: map[string]interface{}{"tokens": tokens, "title": notification.Title, "body": notification.Message, "notification_type": notification.Type, "data": notification.Data}})
 			}
 		}

@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -49,7 +50,7 @@ func (r *ispRepo) GetISPs() ([]*models.ISP, error) {
 		isps = append(isps, &isp)
 	}
 
-	return isps, nil
+	return isps, rows.Err()
 }
 
 func (r *ispRepo) GetISPByID(ispID string) (*models.ISP, error) {
@@ -88,7 +89,41 @@ func (r *ispRepo) GetISPByID(ispID string) (*models.ISP, error) {
 		&isp.IsActive,
 	)
 	if err != nil {
-		return nil, err
+		if errors.Is(err, sql.ErrNoRows) {
+			// Fallback: if ISP table record doesn't exist yet, check users table
+			userQuery := `SELECT id, name, COALESCE(display_name, name), COALESCE(avatar_url, ''), phone, rating, total_ratings, COALESCE(county, ''), COALESCE(town, ''), COALESCE(identity_status, 'unverified'), COALESCE(verified_name, '')
+				FROM users WHERE id = $1`
+			var u models.User
+			var dName string
+			uErr := r.dbReader.QueryRow(userQuery, ispID).Scan(&u.ID, &u.Name, &dName, &u.AvatarURL, &u.Phone, &u.Rating, &u.TotalRatings, &u.County, &u.Town, &u.IdentityStatus, &u.VerifiedName)
+			if uErr == nil {
+				_, _ = r.dbWriter.Exec(`INSERT INTO isps (id, name, display_name, avatar_url, logo_url, customer_care_number, county, sub_county, is_active, created_at, updated_at)
+					VALUES ($1, $2, $3, $4, $4, $5, $6, $7, true, now(), now())
+					ON CONFLICT (id) DO UPDATE SET updated_at = now()`,
+					u.ID, u.Name, dName, u.AvatarURL, u.Phone, u.County, u.Town)
+
+				isp = models.ISP{
+					ID:                 u.ID,
+					Name:               u.Name,
+					DisplayName:        dName,
+					LogoURL:            u.AvatarURL,
+					AvatarURL:          u.AvatarURL,
+					CustomerCareNumber: u.Phone,
+					Rating:             u.Rating,
+					ReviewCount:        u.TotalRatings,
+					County:             u.County,
+					SubCounty:          u.Town,
+					IdentityStatus:     u.IdentityStatus,
+					VerifiedName:       u.VerifiedName,
+					IsActive:           true,
+				}
+				err = nil
+			} else {
+				return nil, err
+			}
+		} else {
+			return nil, err
+		}
 	}
 
 	coverageMap := make(map[string]bool)
@@ -110,6 +145,9 @@ func (r *ispRepo) GetISPByID(ispID string) (*models.ISP, error) {
 				coverageMap[strings.TrimSpace(c)] = true
 			}
 		}
+		if err := covRows.Err(); err != nil {
+			return nil, err
+		}
 	}
 
 	isp.Coverage = make([]string, 0, len(coverageMap))
@@ -123,6 +161,7 @@ func (r *ispRepo) GetISPByID(ispID string) (*models.ISP, error) {
 		return nil, err
 	}
 	isp.Packages = packages
+	_ = r.dbReader.QueryRow(`SELECT count(*) FROM service_requests WHERE (assigned_isp_id = $1 OR target_isp_id = $1) AND status = 'completed'`, ispID).Scan(&isp.JobsDone)
 
 	return &isp, nil
 }
@@ -153,20 +192,22 @@ func (r *ispRepo) CreateISP(isp *models.ISP) error {
 }
 
 func (r *ispRepo) UpdateISP(isp *models.ISP) error {
-	_, err := r.dbWriter.Exec(`INSERT INTO isps(id,name,description,avatar_url,logo_url,customer_care_number,avg_response_time,avg_price,county,sub_county,created_at,updated_at)
-		VALUES($7,$1,$2,$3,$3,$4,$5,$6,COALESCE($8,''),COALESCE($9,''),now(),now())
+	_, err := r.dbWriter.Exec(`INSERT INTO isps(id,name,description,avatar_url,logo_url,customer_care_number,avg_response_time,avg_price,county,sub_county,display_name,is_active,created_at,updated_at)
+		VALUES($7,$1,$2,$3,$3,$4,$5,$6,COALESCE($8,''),COALESCE($9,''),COALESCE($10,''),true,now(),now())
 		ON CONFLICT(id) DO UPDATE SET
-			name=EXCLUDED.name,
-			description=EXCLUDED.description,
-			avatar_url=EXCLUDED.avatar_url,
-			logo_url=EXCLUDED.logo_url,
-			customer_care_number=EXCLUDED.customer_care_number,
-			avg_response_time=EXCLUDED.avg_response_time,
-			avg_price=EXCLUDED.avg_price,
+			name=CASE WHEN EXCLUDED.name <> '' THEN EXCLUDED.name ELSE isps.name END,
+			display_name=CASE WHEN EXCLUDED.display_name <> '' THEN EXCLUDED.display_name ELSE isps.display_name END,
+			description=CASE WHEN EXCLUDED.description <> '' THEN EXCLUDED.description ELSE isps.description END,
+			avatar_url=CASE WHEN EXCLUDED.avatar_url <> '' THEN EXCLUDED.avatar_url ELSE isps.avatar_url END,
+			logo_url=CASE WHEN EXCLUDED.logo_url <> '' THEN EXCLUDED.logo_url ELSE isps.logo_url END,
+			customer_care_number=CASE WHEN EXCLUDED.customer_care_number <> '' THEN EXCLUDED.customer_care_number ELSE isps.customer_care_number END,
+			avg_response_time=CASE WHEN EXCLUDED.avg_response_time > 0 THEN EXCLUDED.avg_response_time ELSE isps.avg_response_time END,
+			avg_price=CASE WHEN EXCLUDED.avg_price > 0 THEN EXCLUDED.avg_price ELSE isps.avg_price END,
 			county=CASE WHEN EXCLUDED.county <> '' THEN EXCLUDED.county ELSE isps.county END,
 			sub_county=CASE WHEN EXCLUDED.sub_county <> '' THEN EXCLUDED.sub_county ELSE isps.sub_county END,
+			is_active=true,
 			updated_at=now()`,
-		isp.Name, isp.Description, isp.LogoURL, isp.CustomerCareNumber, isp.AvgResponseTime, isp.AvgPrice, isp.ID, isp.County, isp.SubCounty)
+		isp.Name, isp.Description, isp.LogoURL, isp.CustomerCareNumber, isp.AvgResponseTime, isp.AvgPrice, isp.ID, isp.County, isp.SubCounty, isp.DisplayName)
 	return err
 }
 
@@ -256,9 +297,10 @@ func (r *ispRepo) ListISPsByPackage(filter models.PackageFilter) ([]*models.ISP,
 	}
 	args = append(args, filter.Limit)
 	order := "cheapest_price ASC,i.rating DESC"
-	if filter.Sort == "price_desc" {
+	switch filter.Sort {
+	case "price_desc":
 		order = "cheapest_price DESC,i.rating DESC"
-	} else if filter.Sort == "rating" {
+	case "rating":
 		order = "i.rating DESC,cheapest_price ASC"
 	}
 	query := fmt.Sprintf(`SELECT i.id,i.name,i.description,COALESCE(i.logo_url,''),COALESCE(i.customer_care_number,''),COALESCE(i.technicians_available,0),COALESCE(i.avg_response_time,0),MIN(COALESCE(cp.price,p.base_price)) AS cheapest_price FROM isps i JOIN isp_packages p ON p.isp_id=i.id JOIN package_units su ON su.id=p.speed_unit_id LEFT JOIN isp_package_county_prices cp ON cp.package_id=p.id AND lower(cp.county)=lower($1) WHERE %s GROUP BY i.id,i.name,i.description,i.logo_url,i.customer_care_number,i.technicians_available,i.avg_response_time,i.rating ORDER BY %s LIMIT $%d`, strings.Join(where, " AND "), order, len(args))
@@ -319,11 +361,12 @@ func (r *ispRepo) ListPackages(filter models.PackageFilter) ([]*models.ISPPackag
 		add("p.speed_value*su.multiplier<=$%d", filter.MaxSpeed*speedMultiplier)
 	}
 	order := "COALESCE(cp.price,p.base_price),p.speed_value*su.multiplier DESC"
-	if filter.Sort == "speed_asc" {
+	switch filter.Sort {
+	case "speed_asc":
 		order = "p.speed_value*su.multiplier ASC"
-	} else if filter.Sort == "speed_desc" {
+	case "speed_desc":
 		order = "p.speed_value*su.multiplier DESC"
-	} else if filter.Sort == "price_desc" {
+	case "price_desc":
 		order = "COALESCE(cp.price,p.base_price) DESC"
 	}
 	if filter.Limit <= 0 || filter.Limit > 100 {
@@ -608,19 +651,35 @@ func (r *ispRepo) SetWorkingCounties(ispID string, counties []string) error {
 		return err
 	}
 	defer tx.Rollback()
+
+	// Deactivate existing serviceability entries for this ISP so removed counties are updated
+	if _, err := tx.Exec(`UPDATE isp_serviceability SET active = false, updated_at = now() WHERE isp_id = $1`, ispID); err != nil {
+		return err
+	}
+
 	for _, c := range counties {
 		c = strings.TrimSpace(c)
 		if c == "" {
 			continue
 		}
-		_, err := tx.Exec(`
-			INSERT INTO isp_serviceability (id, isp_id, county, town, technology, status, active)
-			VALUES (gen_random_uuid(), $1, $2, '', 'fibre', 'serviceable', true)
-			ON CONFLICT (isp_id, COALESCE(location_id::text, ''), lower(county), lower(town), lower(estate), lower(building))
-			DO UPDATE SET active = true, updated_at = now()
+		res, execErr := tx.Exec(`
+			UPDATE isp_serviceability
+			SET active = true, updated_at = now()
+			WHERE isp_id = $1 AND location_id IS NULL AND lower(county) = lower($2) AND town = '' AND estate = '' AND building = ''
 		`, ispID, c)
-		if err != nil {
-			return err
+		if execErr != nil {
+			return execErr
+		}
+		rowsAff, _ := res.RowsAffected()
+		if rowsAff == 0 {
+			_, err = tx.Exec(`
+				INSERT INTO isp_serviceability (id, isp_id, county, town, technology, status, active)
+				VALUES (gen_random_uuid(), $1, $2, '', 'fibre', 'serviceable', true)
+			`, ispID, c)
+			if err != nil {
+				// Fallback update if conflict or race occurred
+				_, _ = tx.Exec(`UPDATE isp_serviceability SET active = true, updated_at = now() WHERE isp_id = $1 AND lower(county) = lower($2)`, ispID, c)
+			}
 		}
 	}
 	return tx.Commit()

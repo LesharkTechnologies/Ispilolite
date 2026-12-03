@@ -260,62 +260,253 @@ func (h *ISPEndpointsHandler) StreamNotifications(w http.ResponseWriter, r *http
 	}
 }
 
-// GetProfile returns the ISP's profile.
+// GetProfile returns the ISP's profile enriched with user account details.
 func (h *ISPEndpointsHandler) GetProfile(w http.ResponseWriter, r *http.Request) {
 	ispID := userIDFromContext(r.Context())
 	isp, err := h.ispService.GetISPByID(ispID)
-	if err != nil {
+	account, userErr := h.userService.GetUserByID(ispID)
+	if err != nil && userErr != nil {
 		respondWithError(w, http.StatusNotFound, "ISP not found")
 		return
 	}
-	respondWithJSON(w, http.StatusOK, dto.APIResponse{Success: true, Data: isp})
+	if isp == nil && account != nil {
+		isp = &models.ISP{
+			ID:                 account.ID,
+			Name:               account.Name,
+			DisplayName:        account.DisplayName,
+			AvatarURL:          account.AvatarURL,
+			LogoURL:            account.AvatarURL,
+			CustomerCareNumber: account.Phone,
+			County:             account.County,
+			SubCounty:          account.Town,
+			IsActive:           true,
+			IdentityStatus:     account.IdentityStatus,
+			VerifiedName:       account.VerifiedName,
+		}
+		if account.County != "" {
+			isp.Coverage = []string{account.County}
+		}
+	}
+
+	phone := ""
+	email := ""
+	role := "isp"
+	if account != nil {
+		phone = account.Phone
+		email = account.Email
+		if account.Role != "" {
+			role = account.Role
+		}
+		if isp.CustomerCareNumber == "" {
+			isp.CustomerCareNumber = account.Phone
+		}
+		if isp.Name == "" {
+			isp.Name = account.Name
+		}
+		if isp.DisplayName == "" {
+			isp.DisplayName = account.DisplayName
+		}
+		if isp.County == "" {
+			isp.County = account.County
+		}
+		if isp.SubCounty == "" {
+			isp.SubCounty = account.Town
+		}
+		if isp.LogoURL == "" {
+			isp.LogoURL = account.AvatarURL
+		}
+		if isp.AvatarURL == "" {
+			isp.AvatarURL = account.AvatarURL
+		}
+	}
+	if isp.CustomerCareNumber != "" && phone == "" {
+		phone = isp.CustomerCareNumber
+	}
+	if len(isp.Coverage) == 0 && isp.County != "" {
+		isp.Coverage = []string{isp.County}
+	}
+
+	data := map[string]any{
+		"id":      isp.ID,
+		"user_id": isp.ID,
+		"name":    isp.Name,
+		"username": func() string {
+			if account != nil {
+				return account.Username
+			}
+			return ""
+		}(),
+		"display_name":          isp.DisplayName,
+		"description":           isp.Description,
+		"avatar_url":            isp.AvatarURL,
+		"logo_url":              isp.LogoURL,
+		"phone":                 phone,
+		"customer_care_number":  isp.CustomerCareNumber,
+		"email":                 email,
+		"role":                  role,
+		"rating":                isp.Rating,
+		"review_count":          isp.ReviewCount,
+		"is_active":             isp.IsActive,
+		"identity_status":       isp.IdentityStatus,
+		"verified_name":         isp.VerifiedName,
+		"county":                isp.County,
+		"sub_county":            isp.SubCounty,
+		"town":                  isp.SubCounty,
+		"village":               isp.Village,
+		"coverage_areas":        isp.Coverage,
+		"working_counties":      isp.Coverage,
+		"packages":              isp.Packages,
+		"packages_count":        len(isp.Packages),
+		"avg_response_time":     isp.AvgResponseTime,
+		"avg_price":             isp.AvgPrice,
+		"technicians_available": isp.TechniciansAvailable,
+	}
+	respondWithJSON(w, http.StatusOK, dto.APIResponse{Success: true, Data: data})
 }
 
-// UpdateProfile updates the ISP's profile.
+// UpdateProfile updates the ISP's profile and workspace coverage.
 func (h *ISPEndpointsHandler) UpdateProfile(w http.ResponseWriter, r *http.Request) {
 	var req dto.ISPProfileRequest
-	if err := decodeJSON(w, r, &req); err != nil || strings.TrimSpace(req.Name) == "" || req.AvgPrice < 0 || req.AvgResponseTime < 0 {
+	if err := decodeJSON(w, r, &req); err != nil || req.AvgPrice < 0 || req.AvgResponseTime < 0 {
 		respondWithError(w, http.StatusBadRequest, "invalid isp profile")
 		return
 	}
 	ispID := userIDFromContext(r.Context())
+	if ispID == "" {
+		respondWithError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	existingISP, _ := h.ispService.GetISPByID(ispID)
+	account, _ := h.userService.GetUserByID(ispID)
+
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		if existingISP != nil && strings.TrimSpace(existingISP.Name) != "" {
+			name = existingISP.Name
+		} else if account != nil && strings.TrimSpace(account.Name) != "" {
+			name = account.Name
+		} else if strings.TrimSpace(req.DisplayName) != "" {
+			name = strings.TrimSpace(req.DisplayName)
+		} else {
+			name = "ISP Provider"
+		}
+	}
+	if strings.TrimSpace(req.Username) != "" {
+		username := strings.TrimSpace(req.Username)
+		if len(username) < 3 || len(username) > 40 || strings.ContainsAny(username, " \t\n") {
+			respondWithError(w, http.StatusBadRequest, "username must be 3-40 characters without spaces")
+			return
+		}
+		if account != nil {
+			account.Username = username
+		}
+	}
+
+	displayName := strings.TrimSpace(req.DisplayName)
+	if displayName == "" && existingISP != nil {
+		displayName = existingISP.DisplayName
+	} else if displayName == "" && account != nil {
+		displayName = account.DisplayName
+	}
+
+	description := strings.TrimSpace(req.Description)
+	if description == "" && existingISP != nil {
+		description = existingISP.Description
+	}
+
+	logoURL := strings.TrimSpace(req.LogoURL)
+	if logoURL == "" && existingISP != nil {
+		logoURL = existingISP.LogoURL
+	} else if logoURL == "" && account != nil {
+		logoURL = account.AvatarURL
+	}
+
+	careNumber := strings.TrimSpace(req.CustomerCareNumber)
+	if careNumber == "" && existingISP != nil {
+		careNumber = existingISP.CustomerCareNumber
+	} else if careNumber == "" && account != nil {
+		careNumber = account.Phone
+	}
+
+	county := strings.TrimSpace(req.County)
+	if county == "" && existingISP != nil {
+		county = existingISP.County
+	} else if county == "" && account != nil {
+		county = account.County
+	}
+
+	subCounty := strings.TrimSpace(req.SubCounty)
+	if subCounty == "" && existingISP != nil {
+		subCounty = existingISP.SubCounty
+	} else if subCounty == "" && account != nil {
+		subCounty = account.Town
+	}
+
+	avgPrice := req.AvgPrice
+	if avgPrice <= 0 && existingISP != nil {
+		avgPrice = existingISP.AvgPrice
+	}
+
+	avgResponse := req.AvgResponseTime
+	if avgResponse <= 0 && existingISP != nil {
+		avgResponse = existingISP.AvgResponseTime
+	}
+
 	isp := &models.ISP{
 		ID:                 ispID,
-		Name:               strings.TrimSpace(req.Name),
-		DisplayName:        strings.TrimSpace(req.DisplayName),
-		Description:        strings.TrimSpace(req.Description),
-		LogoURL:            strings.TrimSpace(req.LogoURL),
-		CustomerCareNumber: strings.TrimSpace(req.CustomerCareNumber),
-		AvgResponseTime:    req.AvgResponseTime,
-		AvgPrice:           req.AvgPrice,
-		County:             strings.TrimSpace(req.County),
-		SubCounty:          strings.TrimSpace(req.SubCounty),
+		Name:               name,
+		DisplayName:        displayName,
+		Description:        description,
+		LogoURL:            logoURL,
+		AvatarURL:          logoURL,
+		CustomerCareNumber: careNumber,
+		AvgResponseTime:    avgResponse,
+		AvgPrice:           avgPrice,
+		County:             county,
+		SubCounty:          subCounty,
+		IsActive:           true,
 	}
 	if err := h.ispService.UpdateISP(isp); err != nil {
 		respondWithError(w, http.StatusInternalServerError, "failed to update isp profile")
 		return
 	}
-	if account, err := h.userService.GetUserByID(ispID); err == nil {
-		account.Name = strings.TrimSpace(req.Name)
-		if strings.TrimSpace(req.DisplayName) != "" {
-			account.DisplayName = strings.TrimSpace(req.DisplayName)
+
+	if account != nil {
+		account.Name = name
+		if displayName != "" {
+			account.DisplayName = displayName
 		}
-		if strings.TrimSpace(req.LogoURL) != "" {
-			account.AvatarURL = strings.TrimSpace(req.LogoURL)
+		if logoURL != "" {
+			account.AvatarURL = logoURL
 		}
-		if strings.TrimSpace(req.County) != "" {
-			account.County = strings.TrimSpace(req.County)
+		if county != "" {
+			account.County = county
+		}
+		if subCounty != "" {
+			account.Town = subCounty
 		}
 		account.UpdatedAt = time.Now().UTC()
-		if err := h.userService.UpdateUser(account); err != nil {
-			respondWithInternalError(w, err)
-			return
-		}
+		_ = h.userService.UpdateUser(account)
 	}
-	if len(req.WorkingCounties) > 0 {
-		_ = h.ispService.SetWorkingCounties(ispID, req.WorkingCounties)
+
+	workingCounties := req.WorkingCounties
+	if len(workingCounties) == 0 && county != "" {
+		workingCounties = []string{county}
 	}
-	respondWithJSON(w, http.StatusOK, dto.APIResponse{Success: true, Message: "isp profile updated"})
+	if len(workingCounties) > 0 {
+		_ = h.ispService.SetWorkingCounties(ispID, workingCounties)
+	}
+
+	updatedISP, _ := h.ispService.GetISPByID(ispID)
+	if updatedISP == nil {
+		updatedISP = isp
+	}
+	respondWithJSON(w, http.StatusOK, dto.APIResponse{
+		Success: true,
+		Message: "isp profile updated",
+		Data:    updatedISP,
+	})
 }
 
 // ListMyPackages returns internet packages belonging to the authenticated ISP.
@@ -397,10 +588,14 @@ func (h *ISPEndpointsHandler) UpdateInstallation(w http.ResponseWriter, r *http.
 		}
 	}
 	installation, err := h.installationService.GetInstallationByID(installationID)
-	if err != nil || installation.IspID != ispID {
+	_, matchedJobErr := h.jobRequestService.GetForParticipant(installationID, ispID)
+	if err != nil || (installation.IspID != ispID && matchedJobErr != nil) {
 		respondWithError(w, http.StatusNotFound, "installation not found")
 		return
 	}
+	// A broadcast match has no target ISP yet; accepting it assigns the
+	// matched ISP and makes subsequent status updates participant-scoped.
+	installation.IspID = ispID
 	installation.Status, installation.TechnicianID, installation.UpdatedAt = req.Status, req.TechnicianID, time.Now().UTC()
 	if err := h.installationService.UpdateInstallation(installation); err != nil {
 		respondWithError(w, http.StatusInternalServerError, "failed to update installation")
